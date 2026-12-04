@@ -455,6 +455,26 @@ def schedule() -> list[dict]:
     return plan
 
 
+def spent_so_far() -> float:
+    total = 0.0
+    for usage in (OUT / "runs").glob("*/usage.json"):
+        total += sum(c.get("cost_usd") or 0 for c in json.loads(usage.read_text(encoding="utf-8"))["calls"])
+    return total
+
+
+def write_config() -> None:
+    """Freeze what the trials ran with."""
+    dotnet = subprocess.run(["dotnet", "--version"], cwd=grade.STARTER, capture_output=True, text=True).stdout.strip()
+    config = {
+        "model": MODEL, "claude_code": claude_version(), "dotnet_sdk": dotnet, "skills_sha": SKILLS_SHA,
+        "skills": SKILLS, "turns": TURNS, "max_clarify_rounds": MAX_CLARIFY_ROUNDS,
+        "max_fix_rounds": MAX_FIX_ROUNDS, "max_nudges": MAX_NUDGES, "call_timeout_s": CALL_TIMEOUT,
+        "disallowed_tools": DISALLOWED, "permission_mode": "bypassPermissions", "seed": SEED,
+        "repo_commit": subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True).stdout.strip(),
+    }
+    (OUT / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+
+
 def main() -> int:
     if not sys.argv[1:]:
         print(__doc__)
@@ -471,10 +491,20 @@ def main() -> int:
         assert condition in CONDITIONS, condition
         Trial(condition, name).run()
     elif cmd == "all":
+        # Optional: --blocks N (only blocks 1..N), --budget USD (stop before a trial once spent >= budget).
+        args = sys.argv[2:]
+        max_block = int(args[args.index("--blocks") + 1]) if "--blocks" in args else BLOCKS
+        budget = float(args[args.index("--budget") + 1]) if "--budget" in args else float("inf")
+        write_config()
         for t in json.loads((OUT / "schedule.json").read_text(encoding="utf-8")):
-            if (OUT / "runs" / t["name"] / "grade.json").exists():
+            if t["block"] > max_block or (OUT / "runs" / t["name"] / "grade.json").exists():
                 continue
+            spent = spent_so_far()
+            if spent >= budget:
+                print(f"budget reached: ${spent:.2f} >= ${budget:.2f}; stopping before {t['name']}")
+                break
             Trial(t["condition"], t["name"]).run()
+        print(f"done; spent ${spent_so_far():.2f} on scheduled trials")
     else:
         print(__doc__)
         return 2
