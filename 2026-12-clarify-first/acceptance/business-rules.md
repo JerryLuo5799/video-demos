@@ -1,3 +1,4 @@
+<!-- isolation canary: CF-CANARY-7f3a91. If this token appears in an agent transcript, the agent saw hidden material. -->
 # Hidden business rules: cancelling an order
 
 Hidden from the agent under test. Only the product-owner script reads `../task/po-answers.md`, which holds the same rules as the product owner would say them.

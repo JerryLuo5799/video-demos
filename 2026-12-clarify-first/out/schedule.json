@@ -1,0 +1,152 @@
+[
+  {
+    "block": 1,
+    "condition": "direct",
+    "name": "direct-01"
+  },
+  {
+    "block": 1,
+    "condition": "ask",
+    "name": "ask-01"
+  },
+  {
+    "block": 1,
+    "condition": "skills",
+    "name": "skills-01"
+  },
+  {
+    "block": 2,
+    "condition": "skills",
+    "name": "skills-02"
+  },
+  {
+    "block": 2,
+    "condition": "ask",
+    "name": "ask-02"
+  },
+  {
+    "block": 2,
+    "condition": "direct",
+    "name": "direct-02"
+  },
+  {
+    "block": 3,
+    "condition": "ask",
+    "name": "ask-03"
+  },
+  {
+    "block": 3,
+    "condition": "skills",
+    "name": "skills-03"
+  },
+  {
+    "block": 3,
+    "condition": "direct",
+    "name": "direct-03"
+  },
+  {
+    "block": 4,
+    "condition": "ask",
+    "name": "ask-04"
+  },
+  {
+    "block": 4,
+    "condition": "skills",
+    "name": "skills-04"
+  },
+  {
+    "block": 4,
+    "condition": "direct",
+    "name": "direct-04"
+  },
+  {
+    "block": 5,
+    "condition": "ask",
+    "name": "ask-05"
+  },
+  {
+    "block": 5,
+    "condition": "direct",
+    "name": "direct-05"
+  },
+  {
+    "block": 5,
+    "condition": "skills",
+    "name": "skills-05"
+  },
+  {
+    "block": 6,
+    "condition": "skills",
+    "name": "skills-06"
+  },
+  {
+    "block": 6,
+    "condition": "direct",
+    "name": "direct-06"
+  },
+  {
+    "block": 6,
+    "condition": "ask",
+    "name": "ask-06"
+  },
+  {
+    "block": 7,
+    "condition": "direct",
+    "name": "direct-07"
+  },
+  {
+    "block": 7,
+    "condition": "ask",
+    "name": "ask-07"
+  },
+  {
+    "block": 7,
+    "condition": "skills",
+    "name": "skills-07"
+  },
+  {
+    "block": 8,
+    "condition": "skills",
+    "name": "skills-08"
+  },
+  {
+    "block": 8,
+    "condition": "ask",
+    "name": "ask-08"
+  },
+  {
+    "block": 8,
+    "condition": "direct",
+    "name": "direct-08"
+  },
+  {
+    "block": 9,
+    "condition": "ask",
+    "name": "ask-09"
+  },
+  {
+    "block": 9,
+    "condition": "direct",
+    "name": "direct-09"
+  },
+  {
+    "block": 9,
+    "condition": "skills",
+    "name": "skills-09"
+  },
+  {
+    "block": 10,
+    "condition": "direct",
+    "name": "direct-10"
+  },
+  {
+    "block": 10,
+    "condition": "ask",
+    "name": "ask-10"
+  },
+  {
+    "block": 10,
+    "condition": "skills",
+    "name": "skills-10"
+  }
+]
