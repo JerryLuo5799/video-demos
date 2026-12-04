@@ -1,0 +1,47 @@
+{
+  "model": "sonnet",
+  "claude_code": "2.1.237 (Claude Code)",
+  "dotnet_sdk": "10.0.404",
+  "skills_sha": "58af1d77d729302e277e034758973e42561a63f8",
+  "skills": [
+    "engineering/grill-with-docs",
+    "productivity/grilling",
+    "engineering/domain-modeling",
+    "engineering/to-spec",
+    "engineering/implement",
+    "engineering/tdd",
+    "engineering/code-review",
+    "engineering/codebase-design"
+  ],
+  "turns": {
+    "clarify": 40,
+    "spec": 40,
+    "implement": 100,
+    "fix": 60,
+    "po": 1
+  },
+  "max_clarify_rounds": 6,
+  "max_fix_rounds": 3,
+  "max_nudges": 2,
+  "call_timeout_s": 3600,
+  "disallowed_tools": [
+    "WebFetch",
+    "WebSearch",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "RemoteTrigger",
+    "PushNotification",
+    "ScheduleWakeup",
+    "Workflow",
+    "DesignSync",
+    "SendMessage",
+    "ShareOnboardingGuide",
+    "ListAgents",
+    "EnterWorktree",
+    "ExitWorktree"
+  ],
+  "permission_mode": "bypassPermissions",
+  "seed": 20261204,
+  "repo_commit": "5a4e6bdd552c0ed7a5d2ad85225374d38f2e3926"
+}

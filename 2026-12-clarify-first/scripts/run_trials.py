@@ -188,17 +188,30 @@ class Trial:
         cfg_ws.mkdir(exist_ok=True)
         cmd = ["claude", "-p", po.build_prompt(message), "--model", MODEL, "--output-format", "json",
                "--max-turns", "1", "--tools", ""]
-        started = time.time()
-        p = subprocess.run(cmd, cwd=cfg_ws, env=clean_env(self.cfg), capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=600, stdin=subprocess.DEVNULL)
-        out = json.loads(p.stdout)
-        self.calls.append({
-            "stage": "po", "rc": p.returncode, "wall_s": round(time.time() - started, 1),
-            "subtype": out.get("subtype"), "num_turns": out.get("num_turns"),
-            "duration_api_ms": out.get("duration_api_ms"), "cost_usd": out.get("total_cost_usd"),
-            "usage": out.get("usage"), "model_usage": out.get("modelUsage"),
-        })
-        return po.parse_classification(out.get("result") or "")
+        for attempt in range(2):
+            started = time.time()
+            p = subprocess.run(cmd, cwd=cfg_ws, env=clean_env(self.cfg), capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=600, stdin=subprocess.DEVNULL)
+            # stdout can hold more than one JSON object (one per line); the last result object is the answer.
+            objects = []
+            for line in p.stdout.splitlines():
+                try:
+                    objects.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+            results = [o for o in objects if isinstance(o, dict) and o.get("type") == "result"]
+            out = results[-1] if results else {}
+            self.calls.append({
+                "stage": "po", "rc": p.returncode, "wall_s": round(time.time() - started, 1),
+                "subtype": out.get("subtype"), "num_turns": out.get("num_turns"), "attempt": attempt,
+                "duration_api_ms": out.get("duration_api_ms"), "cost_usd": out.get("total_cost_usd"),
+                "usage": out.get("usage"), "model_usage": out.get("modelUsage"),
+            })
+            try:
+                return po.parse_classification(out.get("result") or "")
+            except (ValueError, json.JSONDecodeError) as e:
+                (self.dir / f"po-error-{len(self.calls)}.txt").write_text(f"{e}\n---\n{p.stdout}\n---\n{p.stderr}", encoding="utf-8")
+        raise RuntimeError("product owner classification failed twice")
 
     def po_reply(self, message: str, stage: str) -> po.Reply:
         if stage == "ask" and message.strip().endswith("NO MORE QUESTIONS"):
@@ -455,6 +468,14 @@ def schedule() -> list[dict]:
     return plan
 
 
+def note(line: str) -> None:
+    path = OUT / "notes.md"
+    if not path.exists():
+        path.write_text("# Run notes\n\nInfrastructure problems during the trials and what was done about them.\n\n", encoding="utf-8")
+    with path.open("a", encoding="utf-8") as f:
+        f.write(f"- {line}\n")
+
+
 def spent_so_far() -> float:
     total = 0.0
     for usage in (OUT / "runs").glob("*/usage.json"):
@@ -503,7 +524,21 @@ def main() -> int:
             if spent >= budget:
                 print(f"budget reached: ${spent:.2f} >= ${budget:.2f}; stopping before {t['name']}")
                 break
-            Trial(t["condition"], t["name"]).run()
+            # Infrastructure errors (crash in the driver, product owner or grader) are retried once from a
+            # fresh copy; the failed attempt is kept under WORK_DIR/failed/ and logged in out/notes.md.
+            for attempt in range(2):
+                try:
+                    Trial(t["condition"], t["name"]).run()
+                    break
+                except Exception as e:  # noqa: BLE001
+                    failed = WORK / "failed" / f"{t['name']}-attempt{attempt}"
+                    if failed.exists():
+                        shutil.rmtree(failed)
+                    if (WORK / "runs" / t["name"]).exists():
+                        shutil.move(str(WORK / "runs" / t["name"]), str(failed))
+                    note(f"{now()} {t['name']} attempt {attempt}: infrastructure error {e!r}; "
+                         f"{'retrying from a fresh copy' if attempt == 0 else 'giving up'}")
+                    print(f"{t['name']}: infrastructure error {e!r}", flush=True)
         print(f"done; spent ${spent_so_far():.2f} on scheduled trials")
     else:
         print(__doc__)
