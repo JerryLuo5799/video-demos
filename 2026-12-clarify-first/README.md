@@ -1,6 +1,6 @@
 # 先问清再写，Agent 真的少返工吗？
 
-视频：（发布后补链接） · 本期 tag：`2026-12-clarify-first-v1`（发布时打）
+视频：（发布后补链接） · 本期 tag：[`2026-12-clarify-first-v1`](https://github.com/JerryLuo5799/video-demos/tree/2026-12-clarify-first-v1)
 
 起因是 Matt Pocock 的《Watch me ship a 21,000-line feature with mattpocock/skills》（[视频](https://www.youtube.com/watch?v=jVBlkOF8sHk) · [文字版](https://www.aihero.dev/watch-me-ship-a-21-000-line-feature-with-mattpocock-skills~ez95n.md)）。他先让 AI 反过来问清需求，再写 spec、实现。这里用一个自己写的小订单服务，测一下"先问清"到底有没有用、花多少钱。
 
