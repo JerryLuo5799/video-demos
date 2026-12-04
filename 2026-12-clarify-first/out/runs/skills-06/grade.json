@@ -1,0 +1,46 @@
+{
+  "first_round": {
+    "round": 0,
+    "category": "graded",
+    "rules": {
+      "R0": true,
+      "R1": true,
+      "R2": true,
+      "R3": true,
+      "R4": true,
+      "R5": true
+    },
+    "rules_passed": 5,
+    "all_green": true,
+    "regression_failed": [],
+    "own_tests": {
+      "ran": true,
+      "passed": 27,
+      "failed": []
+    }
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "category": "graded",
+      "rules": {
+        "R0": true,
+        "R1": true,
+        "R2": true,
+        "R3": true,
+        "R4": true,
+        "R5": true
+      },
+      "rules_passed": 5,
+      "all_green": true,
+      "regression_failed": [],
+      "own_tests": {
+        "ran": true,
+        "passed": 27,
+        "failed": []
+      }
+    }
+  ],
+  "green_at_round": 0,
+  "fix_rounds_used": 0
+}

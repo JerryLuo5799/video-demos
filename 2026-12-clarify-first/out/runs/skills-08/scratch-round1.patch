@@ -1,0 +1,84 @@
+diff --git a/.scratch/order-cancellation/spec.md b/.scratch/order-cancellation/spec.md
+new file mode 100644
+index 0000000..08cbcb9
+--- /dev/null
++++ b/.scratch/order-cancellation/spec.md
+@@ -0,0 +1,78 @@
++# Order cancellation
++
++Status: ready-for-agent
++
++## Problem Statement
++
++A customer may need to stop an order after placing it — because they changed their mind, ordered by mistake, or no longer want the goods — but only while there's still something to undo. Today `OrderService` has no way to do this: once an order is `Placed`, its only path forward is `Paid` → `Shipped`, with no way back out. Support has no command to offer a customer who asks to cancel, and the system has no record of a cancellation or of money owed back to a customer who already paid.
++
++## Solution
++
++Add a **Cancel** command, `POST /orders/{id}/cancel`, that moves a `Placed` or `Paid` order to `Cancelled`. Cancelling releases any stock the order still had reserved, so other customers can buy it. If the order had already been paid, cancelling also records a **refund** for the full amount paid — this service only records that a refund is owed; actually returning the money is another team's responsibility. A `Shipped` order can never be cancelled, consistent with ADR 0002's existing rule that shipped orders are final. Cancel is idempotent like every other command in this service: cancelling an already-`Cancelled` order succeeds and changes nothing, no matter how much later the repeat request arrives.
++
++## User Stories
++
++1. As a customer, I want to cancel an order I haven't paid for yet, so that I'm not charged for something I no longer want.
++2. As a customer, I want to cancel an order I've already paid for but that hasn't shipped yet, so that I can still back out before it's too late.
++3. As a customer, I want my cancellation to be rejected once the order has shipped, so that I understand I can no longer stop it.
++4. As a customer, I want to see my order's status change to `Cancelled` immediately after cancelling, so that I have confirmation it worked.
++5. As a customer who already paid, I want a refund to be recorded against my order when I cancel, so that I know the business knows it owes me money back.
++6. As a customer who never paid, I want my cancelled order to show no refund, so that the record accurately reflects that no money needs to come back to me.
++7. As a customer, I want to be able to retry a cancel request that may have failed to reach the server, without worrying it will double-cancel, double-release stock, or double-refund me.
++8. As a warehouse/stock system, I want stock reserved for a cancelled order to be released back to available immediately, so that other customers can buy it without unnecessary delay.
++9. As a warehouse/stock system, I want on-hand stock to be unaffected by a cancellation, so that physical inventory counts stay accurate (cancellation only affects the reservation, not goods already in or out of the warehouse).
++10. As the finance/refunds team, I want exactly one refund record per cancelled order, however many times the cancel request is retried, so that we don't double-count money owed to customers.
++11. As the finance/refunds team, I want the refund amount recorded to be the full amount the customer paid, so that we don't need to separately reconcile cancellation refund amounts against original payments.
++12. As an API consumer, I want a 404 when I try to cancel an order that doesn't exist, so that I can distinguish "no such order" from "order exists but can't be cancelled."
++13. As an API consumer, I want a 409 with a machine-readable `code` and a human-readable `message` when an order can't be cancelled, so that I can handle the failure the same way I already handle other command conflicts (`not_payable`, `not_shippable`, etc.).
++14. As an API consumer, I want a successful cancellation to return the same order representation `GET /orders/{id}` would return, so that I don't need a special-cased response shape just for this command.
++15. As an API consumer, I want the order's `refunds` array to be present and empty (`[]`) when there's no refund, rather than null or absent, so that I can always safely iterate over it.
++16. As a developer reading the domain docs, I want the glossary and ADRs to describe cancellation as a documented branch in the order lifecycle, so that the forward-only rule in ADR 0002 doesn't read as contradicted by the code.
++
++## Implementation Decisions
++
++- **New `OrderStatus` value**: `Cancelled`, in addition to the existing `Placed`, `Paid`, `Shipped`. It is reached by branching from `Placed` or `Paid`, not by moving forward along the existing chain. `Shipped` remains final per ADR 0002 — no status, including `Cancelled`, can follow it.
++- **New domain method** on the `Order` aggregate (e.g. `Order.Cancel(now)`, following the same shape as `Order.Pay`/`Order.Ship`: takes the current time from the caller, returns a `DomainResult`/`DomainError`):
++  - From `Placed` → `Cancelled`: releases the order's reserved stock. No refund is recorded.
++  - From `Paid` → `Cancelled`: releases the order's reserved stock, and records exactly one `Refund` for the full amount paid.
++  - From `Cancelled` → `Cancelled` (repeat call): no-op success — returns `DomainResult.Ok()`, does not release stock again, does not record a second refund, regardless of how much time has passed since the first cancellation.
++  - From `Shipped`: fails with a new `OrderErrors.NotCancellable` error (409), consistent in shape with `OrderErrors.NotPayable`/`OrderErrors.NotShippable`.
++  - **Cancellation window**: cancelling only succeeds within 30 minutes of `PlacedAt`, whether the order is `Placed` or `Paid`. Past that window, fails with a new `OrderErrors.CancellationWindowExpired` error (409, code `cancellation_window_expired`), and changes nothing. Discovered from a failing acceptance check after the first implementation pass — not part of the original product-owner grilling session; the 30-minute figure and "counted from `PlacedAt`" are both taken directly from the acceptance check's two failing cases, not independently confirmed with the product owner.
++- **New `Order.CancelledAt`** (`DateTimeOffset?`), set the same way `PaidAt`/`ShippedAt` are, following ADR 0001 (time comes from the injected `TimeProvider`, passed into the domain method as `now`).
++- **New `Refund` concept** on `Order`, parallel to `Payment`: a list (`IReadOnlyList<Refund>`) holding at most one entry per order. Each `Refund` has at least an `Amount` (the full amount paid); also carries a `RefundedAt` timestamp for consistency with how `Payment` carries `PaidAt`. Recording a refund does not call out to any payment provider or external system — it is a database record only.
++- **Handler**: a new method on the application-layer order handlers (alongside `PlaceAsync`/`PayAsync`/`ShipAsync`), following the exact same pattern as `ShipAsync`: look up the order, return `(null, null)` if not found (→ 404 via `ApiErrors.ToResult`), call `order.Cancel(clock.GetUtcNow())`, return `(null, error)` on failure (→ 409), otherwise release stock as needed, `SaveChangesAsync()`, and return `(OrderDto.From(order), null)` (→ 200).
++- **Stock release**: mirrors how `ShipAsync` commits reservations today — guard on whether the order was already `Cancelled` before the call (same `wasX` pattern `ShipAsync` uses for `wasShipped`), and only release stock for each order line when this call is the one that actually performed the transition.
++- **Route**: `POST /orders/{id}/cancel`, no request body, added to the existing `orders` route group alongside `/pay` and `/ship`.
++- **Response contracts**:
++  - `OrderDto` gains `CancelledAt` (`DateTimeOffset?`) and `Refunds` (`IReadOnlyList<RefundDto>`), surfaced the same way `PaidAt`/`ShippedAt` and `Payments`/`PaymentDto` are today.
++  - New `RefundDto(decimal Amount, DateTimeOffset RefundedAt)`, following the shape of `PaymentDto`.
++  - `OrderStatus` continues to serialize as a string (existing `JsonStringEnumConverter` registration covers the new `Cancelled` value automatically).
++- **New error code**: `OrderErrors.NotCancellable` → code `not_cancellable`, message along the lines of "Only placed or paid orders can be cancelled." One generic code covers every rejection case, since the only way to fail today is "already shipped."
++- **Domain docs**: `GLOSSARY.md` and `docs/adr/` already updated in this effort — `GLOSSARY.md` documents `Cancel`, `Refund`, and the branching `Status` line; `docs/adr/0002-...md` has its forward-only clause annotated as superseded; `docs/adr/0003-order-cancellation-branches-status.md` records the branching decision, stock release, refund-recording-not-execution, and idempotency. No further doc changes are expected as part of implementing this spec.
++
++## Testing Decisions
++
++- Tests target **one seam**: HTTP, through the existing `TestApp` (`WebApplicationFactory<Program>`) harness in `OrderApiTests`, calling `POST /orders/{id}/cancel` directly — the same seam already used for `Shipping_commits_the_reservation`, `Shipping_unpaid_order_is_a_conflict`, `Unknown_order_is_not_found`, etc. No parallel `OrderDomainTests` coverage is planned for `Cancel`: the HTTP seam observes every externally-visible effect (status, stock, refunds, idempotency, conflict, 404), so a second seam wouldn't catch anything the first can't.
++- A good test here asserts observable behavior only — status code, response body (`Status`, `CancelledAt`, `Refunds`), and stock state via `GET /products/{sku}` — never internal method calls or EF state.
++- Expected test cases (mirroring existing naming conventions in `OrderApiTests`):
++  - Cancelling a `Placed` order moves it to `Cancelled`, releases reserved stock back to available, leaves `Refunds` empty.
++  - Cancelling a `Paid` order moves it to `Cancelled`, releases reserved stock, records exactly one refund for the full amount paid.
++  - Cancelling a `Shipped` order is a 409 with code `not_cancellable`, and leaves status/stock/refunds unchanged.
++  - Cancelling an already-`Cancelled` order twice is a 200 both times, and does not release stock twice or add a second refund (assert `Refunds` still has exactly one entry, and stock `Available` doesn't change between the two calls).
++  - Cancelling an unknown order id is a 404.
++- Prior art: `OrderApiTests.Shipping_commits_the_reservation` / `Shipping_twice_does_not_move_stock_twice` / `Shipping_unpaid_order_is_a_conflict` / `Unknown_order_is_not_found` are the direct templates for structure and assertions.
++
++## Out of Scope
++
++- Actually returning money to the customer (refund execution/payment-gateway integration) — this service only records that a refund is owed.
++- A reason code, free-text reason, or "cancelled by" actor on the cancellation — the endpoint takes no request body and records none of this.
++- Notifying the customer (email/SMS) of a cancellation or refund.
++- Any change to how `Pay` or `Ship` behave for non-cancelled orders.
++- Partial cancellation (cancelling individual order lines rather than the whole order).
++- Authorization/access-control changes — who is allowed to call this endpoint follows whatever rules already apply to the other order commands.
++- Optimistic concurrency / idempotency-key headers — none exist in this codebase today, and this feature doesn't introduce them; idempotency is handled the same content-based way `Pay`/`Ship` already handle it.
++
++## Further Notes
++
++- This spec assumes a `Paid` order has exactly one `Payment` whose amount equals the order total (the existing `Pay` command enforces `AmountMismatch` otherwise), so "refund the full amount paid" unambiguously means a single refund equal to `Order.Total`.
++- `CancelledAt` and the `RefundedAt` field on `Refund` were not explicitly required by the product owner; they were added by assumption for consistency with the existing `PaidAt`/`ShippedAt`/`Payment.PaidAt` fields, and flagged as such during domain modeling.

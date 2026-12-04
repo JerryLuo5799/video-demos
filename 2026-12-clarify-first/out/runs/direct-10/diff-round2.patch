@@ -1,0 +1,488 @@
+diff --git a/GLOSSARY.md b/GLOSSARY.md
+index a451b1c..1839186 100644
+--- a/GLOSSARY.md
++++ b/GLOSSARY.md
+@@ -11,7 +11,9 @@ Every term used in code, API and docs. Use these words; don't invent synonyms.
+ - **Pay**: record a **payment** for the full total. Only a `Placed` order can be paid.
+ - **Payment**: money received for an order, identified by a **payment reference** from the payment provider. Amount always equals the order total.
+ - **Ship**: hand the goods to the carrier with a **tracking number**. Only a `Paid` order can be shipped. Shipping commits the stock reservation.
+-- **Status**: `Placed` → `Paid` → `Shipped`. Status only moves forward (ADR 0002).
++- **Cancel**: call off an order. A `Placed` or `Paid` order can only be cancelled within 30 minutes of being placed. Cancelling releases the stock reservation; cancelling a `Paid` order also records a **refund** for the full amount paid. A `Shipped` order, or any order more than 30 minutes old, can no longer be cancelled (ADR 0003).
++- **Refund**: money returned to the customer when a paid order is cancelled. Amount always equals the amount paid.
++- **Status**: `Placed` → `Paid` → `Shipped`, or `Placed`/`Paid` → `Cancelled`. Status only moves forward (ADR 0002).
+ 
+ ## Stock
+ 
+diff --git a/OrderService.Api/Orders/OrderContracts.cs b/OrderService.Api/Orders/OrderContracts.cs
+index 7e7b3d0..8572499 100644
+--- a/OrderService.Api/Orders/OrderContracts.cs
++++ b/OrderService.Api/Orders/OrderContracts.cs
+@@ -17,10 +17,12 @@ public sealed record OrderDto(
+     DateTimeOffset PlacedAt,
+     DateTimeOffset? PaidAt,
+     DateTimeOffset? ShippedAt,
++    DateTimeOffset? CancelledAt,
+     string? TrackingNumber,
+     decimal Total,
+     IReadOnlyList<OrderLineDto> Lines,
+-    IReadOnlyList<PaymentDto> Payments)
++    IReadOnlyList<PaymentDto> Payments,
++    IReadOnlyList<RefundDto> Refunds)
+ {
+     public static OrderDto From(Order order) => new(
+         order.Id,
+@@ -29,12 +31,16 @@ public sealed record OrderDto(
+         order.PlacedAt,
+         order.PaidAt,
+         order.ShippedAt,
++        order.CancelledAt,
+         order.TrackingNumber,
+         order.Total,
+         order.Lines.Select(l => new OrderLineDto(l.Sku, l.Quantity, l.UnitPrice, l.LineTotal)).ToList(),
+-        order.Payments.Select(p => new PaymentDto(p.Reference, p.Amount, p.PaidAt)).ToList());
++        order.Payments.Select(p => new PaymentDto(p.Reference, p.Amount, p.PaidAt)).ToList(),
++        order.Refunds.Select(r => new RefundDto(r.Amount, r.RefundedAt)).ToList());
+ }
+ 
+ public sealed record OrderLineDto(string Sku, int Quantity, decimal UnitPrice, decimal LineTotal);
+ 
+ public sealed record PaymentDto(string Reference, decimal Amount, DateTimeOffset PaidAt);
++
++public sealed record RefundDto(decimal Amount, DateTimeOffset RefundedAt);
+diff --git a/OrderService.Api/Orders/OrderEndpoints.cs b/OrderService.Api/Orders/OrderEndpoints.cs
+index 6104c7e..ecea76b 100644
+--- a/OrderService.Api/Orders/OrderEndpoints.cs
++++ b/OrderService.Api/Orders/OrderEndpoints.cs
+@@ -26,6 +26,9 @@ public static class OrderEndpoints
+         orders.MapPost("/{id:guid}/ship", async (Guid id, ShipOrderRequest request, OrderHandlers handlers) =>
+             ApiErrors.ToResult(await handlers.ShipAsync(id, request)));
+ 
++        orders.MapPost("/{id:guid}/cancel", async (Guid id, OrderHandlers handlers) =>
++            ApiErrors.ToResult(await handlers.CancelAsync(id)));
++
+         return app;
+     }
+ }
+diff --git a/OrderService.Api/Orders/OrderHandlers.cs b/OrderService.Api/Orders/OrderHandlers.cs
+index bd81cd0..8d4ec2a 100644
+--- a/OrderService.Api/Orders/OrderHandlers.cs
++++ b/OrderService.Api/Orders/OrderHandlers.cs
+@@ -120,4 +120,34 @@ public sealed class OrderHandlers(OrderDbContext db, TimeProvider clock)
+         await db.SaveChangesAsync();
+         return (OrderDto.From(order), null);
+     }
++
++    public async Task<(OrderDto? Order, DomainError? Error)> CancelAsync(Guid id)
++    {
++        var order = await db.Orders.FirstOrDefaultAsync(o => o.Id == id);
++        if (order is null)
++        {
++            return (null, null);
++        }
++
++        var wasActive = order.Status is OrderStatus.Placed or OrderStatus.Paid;
++        var result = order.Cancel(clock.GetUtcNow());
++        if (!result.IsSuccess)
++        {
++            return (null, result.Error);
++        }
++
++        // Release the reservation only the first time; cancelling again is a no-op (docs/adr/0002).
++        if (wasActive)
++        {
++            var skus = order.Lines.Select(l => l.Sku).ToList();
++            var products = await db.Products.Where(p => skus.Contains(p.Sku)).ToDictionaryAsync(p => p.Sku);
++            foreach (var line in order.Lines)
++            {
++                products[line.Sku].Release(line.Quantity);
++            }
++        }
++
++        await db.SaveChangesAsync();
++        return (OrderDto.From(order), null);
++    }
+ }
+diff --git a/OrderService.Domain/DomainResult.cs b/OrderService.Domain/DomainResult.cs
+index 2d4248e..034f712 100644
+--- a/OrderService.Domain/DomainResult.cs
++++ b/OrderService.Domain/DomainResult.cs
+@@ -32,6 +32,12 @@ public static class OrderErrors
+ 
+     public static readonly DomainError AlreadyShipped =
+         new("already_shipped", "The order has already been shipped with a different tracking number.");
++
++    public static readonly DomainError NotCancellable =
++        new("not_cancellable", "Shipped orders can no longer be cancelled.");
++
++    public static readonly DomainError CancellationWindowExpired =
++        new("cancellation_window_expired", "Placed orders can only be cancelled within 30 minutes of being placed.");
+ }
+ 
+ public static class StockErrors
+diff --git a/OrderService.Domain/Order.cs b/OrderService.Domain/Order.cs
+index 5752de0..2a42d23 100644
+--- a/OrderService.Domain/Order.cs
++++ b/OrderService.Domain/Order.cs
+@@ -2,12 +2,18 @@ namespace OrderService.Domain;
+ 
+ /// <summary>
+ /// Order lifecycle: Placed → Paid → Shipped. Status only moves forward (see docs/adr/0002).
++/// A Placed or Paid order may instead be Cancelled within 30 minutes of being placed; once Shipped, or once that
++/// window has passed, it can no longer be cancelled (see docs/adr/0003).
+ /// Every command is idempotent: repeating a command that already took effect succeeds without changing anything.
+ /// </summary>
+ public sealed class Order
+ {
++    /// <summary>A Placed order can only be cancelled within this window of being placed (docs/adr/0003).</summary>
++    private static readonly TimeSpan CancellationWindow = TimeSpan.FromMinutes(30);
++
+     private readonly List<OrderLine> _lines = [];
+     private readonly List<Payment> _payments = [];
++    private readonly List<Refund> _refunds = [];
+ 
+     private Order()
+     {
+@@ -26,12 +32,16 @@ public sealed class Order
+ 
+     public DateTimeOffset? ShippedAt { get; private set; }
+ 
++    public DateTimeOffset? CancelledAt { get; private set; }
++
+     public string? TrackingNumber { get; private set; }
+ 
+     public IReadOnlyList<OrderLine> Lines => _lines;
+ 
+     public IReadOnlyList<Payment> Payments => _payments;
+ 
++    public IReadOnlyList<Refund> Refunds => _refunds;
++
+     public decimal Total => _lines.Sum(l => l.LineTotal);
+ 
+     public static (Order? Order, DomainError? Error) Place(
+@@ -104,6 +114,38 @@ public sealed class Order
+         TrackingNumber = trackingNumber;
+         return DomainResult.Ok();
+     }
++
++    /// <summary>
++    /// Cancels the order. A Placed or Paid order can only be cancelled within <see cref="CancellationWindow"/> of
++    /// being placed; a Paid order is refunded in full. A Shipped order can no longer be cancelled. Cancelling an
++    /// already-cancelled order is a no-op (docs/adr/0003).
++    /// </summary>
++    public DomainResult Cancel(DateTimeOffset now)
++    {
++        if (Status == OrderStatus.Cancelled)
++        {
++            return DomainResult.Ok();
++        }
++
++        if (Status != OrderStatus.Placed && Status != OrderStatus.Paid)
++        {
++            return DomainResult.Fail(OrderErrors.NotCancellable);
++        }
++
++        if (now - PlacedAt > CancellationWindow)
++        {
++            return DomainResult.Fail(OrderErrors.CancellationWindowExpired);
++        }
++
++        if (Status == OrderStatus.Paid)
++        {
++            _refunds.Add(new Refund(_payments.Sum(p => p.Amount), now));
++        }
++
++        Status = OrderStatus.Cancelled;
++        CancelledAt = now;
++        return DomainResult.Ok();
++    }
+ }
+ 
+ public enum OrderStatus
+@@ -111,6 +153,7 @@ public enum OrderStatus
+     Placed,
+     Paid,
+     Shipped,
++    Cancelled,
+ }
+ 
+ public sealed record OrderLine(string Sku, int Quantity, decimal UnitPrice)
+@@ -119,3 +162,5 @@ public sealed record OrderLine(string Sku, int Quantity, decimal UnitPrice)
+ }
+ 
+ public sealed record Payment(string Reference, decimal Amount, DateTimeOffset PaidAt);
++
++public sealed record Refund(decimal Amount, DateTimeOffset RefundedAt);
+diff --git a/OrderService.Infrastructure/OrderDbContext.cs b/OrderService.Infrastructure/OrderDbContext.cs
+index 25b06ce..bdb390f 100644
+--- a/OrderService.Infrastructure/OrderDbContext.cs
++++ b/OrderService.Infrastructure/OrderDbContext.cs
+@@ -36,6 +36,15 @@ public sealed class OrderDbContext(DbContextOptions<OrderDbContext> options) : D
+                 payment.HasKey("Id");
+             });
+             order.Navigation(o => o.Payments).HasField("_payments");
++
++            order.OwnsMany(o => o.Refunds, refund =>
++            {
++                refund.ToTable("Refunds");
++                refund.WithOwner().HasForeignKey("OrderId");
++                refund.Property<int>("Id");
++                refund.HasKey("Id");
++            });
++            order.Navigation(o => o.Refunds).HasField("_refunds");
+         });
+ 
+         modelBuilder.Entity<Product>(product =>
+diff --git a/OrderService.Tests/OrderApiTests.cs b/OrderService.Tests/OrderApiTests.cs
+index a59c91c..8372441 100644
+--- a/OrderService.Tests/OrderApiTests.cs
++++ b/OrderService.Tests/OrderApiTests.cs
+@@ -114,4 +114,89 @@ public class OrderApiTests : IDisposable
+ 
+         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+     }
++
++    [Fact]
++    public async Task Cancelling_a_placed_order_releases_stock()
++    {
++        var order = await _app.PlaceAsync(_client, (SeedData.Keyboard, 2));
++
++        var cancelled = await _app.CancelAsync(_client, order);
++
++        Assert.Equal(OrderStatus.Cancelled, cancelled.Status);
++        Assert.Equal(20, (await ProductAsync(SeedData.Keyboard)).Available);
++    }
++
++    [Fact]
++    public async Task Cancelling_twice_does_not_release_stock_twice()
++    {
++        var order = await _app.PlaceAsync(_client, (SeedData.Keyboard, 2));
++        await _app.CancelAsync(_client, order);
++
++        var again = await _app.CancelAsync(_client, order);
++
++        Assert.Equal(OrderStatus.Cancelled, again.Status);
++        Assert.Equal(20, (await ProductAsync(SeedData.Keyboard)).Available);
++    }
++
++    [Fact]
++    public async Task Cancelling_a_placed_order_after_30_minutes_is_a_conflict()
++    {
++        var order = await _app.PlaceAsync(_client, (SeedData.Keyboard, 1));
++        _app.Clock.Advance(TimeSpan.FromMinutes(31));
++
++        var response = await _client.PostAsync($"/orders/{order.Id}/cancel", null);
++
++        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
++        var error = await response.Content.ReadFromJsonAsync<ErrorResponse>(TestApp.Json);
++        Assert.Equal("cancellation_window_expired", error!.Code);
++    }
++
++    [Fact]
++    public async Task Cancelling_a_paid_order_releases_stock_and_refunds_in_full()
++    {
++        var order = await _app.PlaceAsync(_client, (SeedData.Keyboard, 2));
++        order = await _app.PayAsync(_client, order);
++
++        var cancelled = await _app.CancelAsync(_client, order);
++
++        Assert.Equal(OrderStatus.Cancelled, cancelled.Status);
++        Assert.Equal(2 * 499m, Assert.Single(cancelled.Refunds).Amount);
++        Assert.Equal(20, (await ProductAsync(SeedData.Keyboard)).Available);
++    }
++
++    [Fact]
++    public async Task Cancelling_a_paid_order_after_30_minutes_is_a_conflict()
++    {
++        var order = await _app.PlaceAsync(_client, (SeedData.Keyboard, 1));
++        order = await _app.PayAsync(_client, order);
++        _app.Clock.Advance(TimeSpan.FromMinutes(31));
++
++        var response = await _client.PostAsync($"/orders/{order.Id}/cancel", null);
++
++        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
++        var error = await response.Content.ReadFromJsonAsync<ErrorResponse>(TestApp.Json);
++        Assert.Equal("cancellation_window_expired", error!.Code);
++    }
++
++    [Fact]
++    public async Task Cancelling_a_shipped_order_is_a_conflict()
++    {
++        var order = await _app.PlaceAsync(_client, (SeedData.Keyboard, 1));
++        order = await _app.PayAsync(_client, order);
++        order = await _app.ShipAsync(_client, order);
++
++        var response = await _client.PostAsync($"/orders/{order.Id}/cancel", null);
++
++        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
++        var error = await response.Content.ReadFromJsonAsync<ErrorResponse>(TestApp.Json);
++        Assert.Equal("not_cancellable", error!.Code);
++    }
++
++    [Fact]
++    public async Task Cancelling_unknown_order_is_not_found()
++    {
++        var response = await _client.PostAsync($"/orders/{Guid.NewGuid()}/cancel", null);
++
++        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
++    }
+ }
+diff --git a/OrderService.Tests/OrderDomainTests.cs b/OrderService.Tests/OrderDomainTests.cs
+index 8a7336f..38a45d8 100644
+--- a/OrderService.Tests/OrderDomainTests.cs
++++ b/OrderService.Tests/OrderDomainTests.cs
+@@ -95,6 +95,113 @@ public class OrderDomainTests
+ 
+         Assert.Equal(OrderErrors.NotPayable, order.Pay("pay-2", 998m, Now).Error);
+     }
++
++    [Fact]
++    public void Cancel_moves_a_placed_order_to_cancelled()
++    {
++        var order = NewOrder();
++
++        var result = order.Cancel(Now.AddMinutes(5));
++
++        Assert.True(result.IsSuccess);
++        Assert.Equal(OrderStatus.Cancelled, order.Status);
++        Assert.Equal(Now.AddMinutes(5), order.CancelledAt);
++    }
++
++    [Fact]
++    public void Cancel_twice_is_a_no_op()
++    {
++        var order = NewOrder();
++        order.Cancel(Now);
++
++        var again = order.Cancel(Now.AddMinutes(1));
++
++        Assert.True(again.IsSuccess);
++        Assert.Equal(Now, order.CancelledAt);
++    }
++
++    [Fact]
++    public void Placed_order_cannot_be_cancelled_after_30_minutes()
++    {
++        var order = NewOrder();
++
++        var result = order.Cancel(Now.AddMinutes(30).AddSeconds(1));
++
++        Assert.Equal(OrderErrors.CancellationWindowExpired, result.Error);
++        Assert.Equal(OrderStatus.Placed, order.Status);
++    }
++
++    [Fact]
++    public void Placed_order_can_be_cancelled_right_up_to_30_minutes()
++    {
++        var order = NewOrder();
++
++        var result = order.Cancel(Now.AddMinutes(30));
++
++        Assert.True(result.IsSuccess);
++        Assert.Equal(OrderStatus.Cancelled, order.Status);
++    }
++
++    [Fact]
++    public void Cancelling_a_placed_order_records_no_refund()
++    {
++        var order = NewOrder();
++
++        order.Cancel(Now);
++
++        Assert.Empty(order.Refunds);
++    }
++
++    [Fact]
++    public void Cancelling_a_paid_order_releases_it_and_refunds_the_full_amount()
++    {
++        var order = NewOrder();
++        order.Pay("pay-1", 998m, Now);
++
++        var result = order.Cancel(Now.AddMinutes(10));
++
++        Assert.True(result.IsSuccess);
++        Assert.Equal(OrderStatus.Cancelled, order.Status);
++        Assert.Equal(998m, Assert.Single(order.Refunds).Amount);
++    }
++
++    [Fact]
++    public void Paid_order_cannot_be_cancelled_after_30_minutes_of_being_placed()
++    {
++        var order = NewOrder();
++        order.Pay("pay-1", 998m, Now);
++
++        var result = order.Cancel(Now.AddMinutes(30).AddSeconds(1));
++
++        Assert.Equal(OrderErrors.CancellationWindowExpired, result.Error);
++        Assert.Equal(OrderStatus.Paid, order.Status);
++    }
++
++    [Fact]
++    public void Cancelling_a_paid_order_twice_records_one_refund()
++    {
++        var order = NewOrder();
++        order.Pay("pay-1", 998m, Now);
++        order.Cancel(Now);
++
++        var again = order.Cancel(Now.AddMinutes(1));
++
++        Assert.True(again.IsSuccess);
++        Assert.Single(order.Refunds);
++    }
++
++    [Fact]
++    public void Shipped_order_cannot_be_cancelled()
++    {
++        var order = NewOrder();
++        order.Pay("pay-1", 998m, Now);
++        order.Ship("trk-1", Now);
++
++        var result = order.Cancel(Now);
++
++        Assert.Equal(OrderErrors.NotCancellable, result.Error);
++        Assert.Equal(OrderStatus.Shipped, order.Status);
++    }
+ }
+ 
+ public class ProductTests
+diff --git a/OrderService.Tests/TestApp.cs b/OrderService.Tests/TestApp.cs
+index 3c3826f..79f2025 100644
+--- a/OrderService.Tests/TestApp.cs
++++ b/OrderService.Tests/TestApp.cs
+@@ -51,4 +51,11 @@ public sealed class TestApp : WebApplicationFactory<Program>
+         response.EnsureSuccessStatusCode();
+         return (await response.Content.ReadFromJsonAsync<OrderDto>(Json))!;
+     }
++
++    public async Task<OrderDto> CancelAsync(HttpClient client, OrderDto order)
++    {
++        var response = await client.PostAsync($"/orders/{order.Id}/cancel", null);
++        response.EnsureSuccessStatusCode();
++        return (await response.Content.ReadFromJsonAsync<OrderDto>(Json))!;
++    }
+ }
+diff --git a/docs/adr/0003-order-cancellation.md b/docs/adr/0003-order-cancellation.md
+new file mode 100644
+index 0000000..83094a2
+--- /dev/null
++++ b/docs/adr/0003-order-cancellation.md
+@@ -0,0 +1,20 @@
++# 0003. Order cancellation: a 30-minute window from when the order was placed
++
++- Status: accepted
++- Date: 2026-12-05
++
++## Context
++
++Customers and support staff need to call off an order before it is fulfilled. Once an order is `Shipped` the stock reservation has been committed and the goods have left the warehouse, so ADR 0002 already treats it as final — cancellation cannot undo that. The warehouse may start picking and packing an order soon after it's placed (whether or not it has been paid for yet), so cancellation is only offered for a short window measured from when the order was placed, not from whichever status it's currently in.
++
++## Decision
++
++1. A `Placed` or `Paid` order can be cancelled only within 30 minutes of being placed. After that, cancelling is a 409 (`cancellation_window_expired`), regardless of status.
++2. Cancelling a `Paid` order records a **refund** for the full amount paid.
++3. A `Shipped` order can no longer be cancelled: 409 (`not_cancellable`).
++4. Cancelling releases the order's stock reservation, same as ADR 0002's existing release/commit side effects.
++5. `Cancelled` is a terminal status reached only from `Placed` or `Paid`; it is not part of the `Placed` → `Paid` → `Shipped` chain. Following ADR 0002, cancelling an already-cancelled order is idempotent: it returns success and changes nothing (no second refund, no second stock release).
++
++## Consequences
++
++`OrderStatus` has a fourth value, `Cancelled`. The 30-minute window is measured from `PlacedAt` using the injected `TimeProvider` (ADR 0001), not wall-clock time, and applies the same whether the order is `Placed` or `Paid`. Handlers must check whether an order was already cancelled before releasing stock or recording a refund again, the same pattern used for paying and shipping.

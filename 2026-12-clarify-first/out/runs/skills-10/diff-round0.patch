@@ -1,0 +1,409 @@
+diff --git a/GLOSSARY.md b/GLOSSARY.md
+index a451b1c..e5e2e8f 100644
+--- a/GLOSSARY.md
++++ b/GLOSSARY.md
+@@ -11,7 +11,9 @@ Every term used in code, API and docs. Use these words; don't invent synonyms.
+ - **Pay**: record a **payment** for the full total. Only a `Placed` order can be paid.
+ - **Payment**: money received for an order, identified by a **payment reference** from the payment provider. Amount always equals the order total.
+ - **Ship**: hand the goods to the carrier with a **tracking number**. Only a `Paid` order can be shipped. Shipping commits the stock reservation.
+-- **Status**: `Placed` → `Paid` → `Shipped`. Status only moves forward (ADR 0002).
++- **Cancel**: stop an order before it ships. Only a `Placed` or `Paid` order can be cancelled; a `Shipped` order never can. Cancelling releases the order's reserved stock and, if the order was paid, records a **refund** (ADR 0003).
++- **Refund**: a record that the full amount of an order's **payment** is owed back to the customer, created when a `Paid` order is cancelled. Recording a refund does not move money — sending it back is handled elsewhere (ADR 0003).
++- **Status**: `Placed` → `Paid` → `Shipped`, or `Placed`/`Paid` → `Cancelled`. Status only moves forward; cancellation is the one branch off that line (ADR 0002, ADR 0003).
+ 
+ ## Stock
+ 
+diff --git a/OrderService.Api/Orders/OrderContracts.cs b/OrderService.Api/Orders/OrderContracts.cs
+index 7e7b3d0..8572499 100644
+--- a/OrderService.Api/Orders/OrderContracts.cs
++++ b/OrderService.Api/Orders/OrderContracts.cs
+@@ -17,10 +17,12 @@ public sealed record OrderDto(
+     DateTimeOffset PlacedAt,
+     DateTimeOffset? PaidAt,
+     DateTimeOffset? ShippedAt,
++    DateTimeOffset? CancelledAt,
+     string? TrackingNumber,
+     decimal Total,
+     IReadOnlyList<OrderLineDto> Lines,
+-    IReadOnlyList<PaymentDto> Payments)
++    IReadOnlyList<PaymentDto> Payments,
++    IReadOnlyList<RefundDto> Refunds)
+ {
+     public static OrderDto From(Order order) => new(
+         order.Id,
+@@ -29,12 +31,16 @@ public sealed record OrderDto(
+         order.PlacedAt,
+         order.PaidAt,
+         order.ShippedAt,
++        order.CancelledAt,
+         order.TrackingNumber,
+         order.Total,
+         order.Lines.Select(l => new OrderLineDto(l.Sku, l.Quantity, l.UnitPrice, l.LineTotal)).ToList(),
+-        order.Payments.Select(p => new PaymentDto(p.Reference, p.Amount, p.PaidAt)).ToList());
++        order.Payments.Select(p => new PaymentDto(p.Reference, p.Amount, p.PaidAt)).ToList(),
++        order.Refunds.Select(r => new RefundDto(r.Amount, r.RefundedAt)).ToList());
+ }
+ 
+ public sealed record OrderLineDto(string Sku, int Quantity, decimal UnitPrice, decimal LineTotal);
+ 
+ public sealed record PaymentDto(string Reference, decimal Amount, DateTimeOffset PaidAt);
++
++public sealed record RefundDto(decimal Amount, DateTimeOffset RefundedAt);
+diff --git a/OrderService.Api/Orders/OrderEndpoints.cs b/OrderService.Api/Orders/OrderEndpoints.cs
+index 6104c7e..ecea76b 100644
+--- a/OrderService.Api/Orders/OrderEndpoints.cs
++++ b/OrderService.Api/Orders/OrderEndpoints.cs
+@@ -26,6 +26,9 @@ public static class OrderEndpoints
+         orders.MapPost("/{id:guid}/ship", async (Guid id, ShipOrderRequest request, OrderHandlers handlers) =>
+             ApiErrors.ToResult(await handlers.ShipAsync(id, request)));
+ 
++        orders.MapPost("/{id:guid}/cancel", async (Guid id, OrderHandlers handlers) =>
++            ApiErrors.ToResult(await handlers.CancelAsync(id)));
++
+         return app;
+     }
+ }
+diff --git a/OrderService.Api/Orders/OrderHandlers.cs b/OrderService.Api/Orders/OrderHandlers.cs
+index bd81cd0..979c1c5 100644
+--- a/OrderService.Api/Orders/OrderHandlers.cs
++++ b/OrderService.Api/Orders/OrderHandlers.cs
+@@ -120,4 +120,34 @@ public sealed class OrderHandlers(OrderDbContext db, TimeProvider clock)
+         await db.SaveChangesAsync();
+         return (OrderDto.From(order), null);
+     }
++
++    public async Task<(OrderDto? Order, DomainError? Error)> CancelAsync(Guid id)
++    {
++        var order = await db.Orders.FirstOrDefaultAsync(o => o.Id == id);
++        if (order is null)
++        {
++            return (null, null);
++        }
++
++        var wasCancelled = order.Status == OrderStatus.Cancelled;
++        var result = order.Cancel(clock.GetUtcNow());
++        if (!result.IsSuccess)
++        {
++            return (null, result.Error);
++        }
++
++        // Release reserved stock only the first time; cancelling again is a no-op (docs/adr/0002, 0003).
++        if (!wasCancelled)
++        {
++            var skus = order.Lines.Select(l => l.Sku).ToList();
++            var products = await db.Products.Where(p => skus.Contains(p.Sku)).ToDictionaryAsync(p => p.Sku);
++            foreach (var line in order.Lines)
++            {
++                products[line.Sku].Release(line.Quantity);
++            }
++        }
++
++        await db.SaveChangesAsync();
++        return (OrderDto.From(order), null);
++    }
+ }
+diff --git a/OrderService.Domain/DomainResult.cs b/OrderService.Domain/DomainResult.cs
+index 2d4248e..b85bc08 100644
+--- a/OrderService.Domain/DomainResult.cs
++++ b/OrderService.Domain/DomainResult.cs
+@@ -32,6 +32,9 @@ public static class OrderErrors
+ 
+     public static readonly DomainError AlreadyShipped =
+         new("already_shipped", "The order has already been shipped with a different tracking number.");
++
++    public static readonly DomainError NotCancellable =
++        new("not_cancellable", "Shipped orders cannot be cancelled.");
+ }
+ 
+ public static class StockErrors
+diff --git a/OrderService.Domain/Order.cs b/OrderService.Domain/Order.cs
+index 5752de0..4fd4927 100644
+--- a/OrderService.Domain/Order.cs
++++ b/OrderService.Domain/Order.cs
+@@ -1,13 +1,15 @@
+ namespace OrderService.Domain;
+ 
+ /// <summary>
+-/// Order lifecycle: Placed → Paid → Shipped. Status only moves forward (see docs/adr/0002).
++/// Order lifecycle: Placed → Paid → Shipped, or Placed/Paid → Cancelled (see docs/adr/0002, 0003).
++/// Status only moves forward; cancellation is the one branch off that line.
+ /// Every command is idempotent: repeating a command that already took effect succeeds without changing anything.
+ /// </summary>
+ public sealed class Order
+ {
+     private readonly List<OrderLine> _lines = [];
+     private readonly List<Payment> _payments = [];
++    private readonly List<Refund> _refunds = [];
+ 
+     private Order()
+     {
+@@ -26,12 +28,16 @@ public sealed class Order
+ 
+     public DateTimeOffset? ShippedAt { get; private set; }
+ 
++    public DateTimeOffset? CancelledAt { get; private set; }
++
+     public string? TrackingNumber { get; private set; }
+ 
+     public IReadOnlyList<OrderLine> Lines => _lines;
+ 
+     public IReadOnlyList<Payment> Payments => _payments;
+ 
++    public IReadOnlyList<Refund> Refunds => _refunds;
++
+     public decimal Total => _lines.Sum(l => l.LineTotal);
+ 
+     public static (Order? Order, DomainError? Error) Place(
+@@ -104,6 +110,29 @@ public sealed class Order
+         TrackingNumber = trackingNumber;
+         return DomainResult.Ok();
+     }
++
++    /// <summary>Cancels the order. Cancelling again is a no-op.</summary>
++    public DomainResult Cancel(DateTimeOffset now)
++    {
++        if (Status == OrderStatus.Cancelled)
++        {
++            return DomainResult.Ok();
++        }
++
++        if (Status == OrderStatus.Shipped)
++        {
++            return DomainResult.Fail(OrderErrors.NotCancellable);
++        }
++
++        if (Status == OrderStatus.Paid)
++        {
++            _refunds.Add(new Refund(_payments.Sum(p => p.Amount), now));
++        }
++
++        Status = OrderStatus.Cancelled;
++        CancelledAt = now;
++        return DomainResult.Ok();
++    }
+ }
+ 
+ public enum OrderStatus
+@@ -111,6 +140,7 @@ public enum OrderStatus
+     Placed,
+     Paid,
+     Shipped,
++    Cancelled,
+ }
+ 
+ public sealed record OrderLine(string Sku, int Quantity, decimal UnitPrice)
+@@ -119,3 +149,5 @@ public sealed record OrderLine(string Sku, int Quantity, decimal UnitPrice)
+ }
+ 
+ public sealed record Payment(string Reference, decimal Amount, DateTimeOffset PaidAt);
++
++public sealed record Refund(decimal Amount, DateTimeOffset RefundedAt);
+diff --git a/OrderService.Infrastructure/OrderDbContext.cs b/OrderService.Infrastructure/OrderDbContext.cs
+index 25b06ce..bdb390f 100644
+--- a/OrderService.Infrastructure/OrderDbContext.cs
++++ b/OrderService.Infrastructure/OrderDbContext.cs
+@@ -36,6 +36,15 @@ public sealed class OrderDbContext(DbContextOptions<OrderDbContext> options) : D
+                 payment.HasKey("Id");
+             });
+             order.Navigation(o => o.Payments).HasField("_payments");
++
++            order.OwnsMany(o => o.Refunds, refund =>
++            {
++                refund.ToTable("Refunds");
++                refund.WithOwner().HasForeignKey("OrderId");
++                refund.Property<int>("Id");
++                refund.HasKey("Id");
++            });
++            order.Navigation(o => o.Refunds).HasField("_refunds");
+         });
+ 
+         modelBuilder.Entity<Product>(product =>
+diff --git a/OrderService.Tests/OrderApiTests.cs b/OrderService.Tests/OrderApiTests.cs
+index a59c91c..6811533 100644
+--- a/OrderService.Tests/OrderApiTests.cs
++++ b/OrderService.Tests/OrderApiTests.cs
+@@ -114,4 +114,73 @@ public class OrderApiTests : IDisposable
+ 
+         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+     }
++
++    [Fact]
++    public async Task Cancelling_a_placed_order_releases_stock()
++    {
++        var order = await _app.PlaceAsync(_client, (SeedData.Keyboard, 3));
++
++        var cancelled = await _app.CancelAsync(_client, order);
++
++        Assert.Equal(OrderStatus.Cancelled, cancelled.Status);
++        Assert.Empty(cancelled.Refunds);
++        var keyboard = await ProductAsync(SeedData.Keyboard);
++        Assert.Equal(20, keyboard.OnHand);
++        Assert.Equal(20, keyboard.Available);
++    }
++
++    [Fact]
++    public async Task Cancelling_a_paid_order_releases_stock_and_records_a_refund()
++    {
++        var order = await _app.PlaceAsync(_client, (SeedData.Keyboard, 3));
++        order = await _app.PayAsync(_client, order);
++
++        var cancelled = await _app.CancelAsync(_client, order);
++
++        Assert.Equal(OrderStatus.Cancelled, cancelled.Status);
++        var refund = Assert.Single(cancelled.Refunds);
++        Assert.Equal(3 * 499m, refund.Amount);
++        var keyboard = await ProductAsync(SeedData.Keyboard);
++        Assert.Equal(20, keyboard.OnHand);
++        Assert.Equal(20, keyboard.Available);
++    }
++
++    [Fact]
++    public async Task Cancelling_twice_does_not_release_stock_or_refund_twice_even_much_later()
++    {
++        var order = await _app.PlaceAsync(_client, (SeedData.Keyboard, 3));
++        order = await _app.PayAsync(_client, order);
++        var cancelled = await _app.CancelAsync(_client, order);
++        _app.Clock.Advance(TimeSpan.FromDays(30));
++
++        var again = await _app.CancelAsync(_client, cancelled);
++
++        Assert.Single(again.Refunds);
++        Assert.Equal(cancelled.CancelledAt, again.CancelledAt);
++        var keyboard = await ProductAsync(SeedData.Keyboard);
++        Assert.Equal(20, keyboard.OnHand);
++        Assert.Equal(20, keyboard.Available);
++    }
++
++    [Fact]
++    public async Task Cancelling_a_shipped_order_is_a_conflict()
++    {
++        var order = await _app.PlaceAsync(_client, (SeedData.Keyboard, 1));
++        order = await _app.PayAsync(_client, order);
++        order = await _app.ShipAsync(_client, order);
++
++        var response = await _client.PostAsync($"/orders/{order.Id}/cancel", null);
++
++        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
++        var error = await response.Content.ReadFromJsonAsync<ErrorResponse>(TestApp.Json);
++        Assert.Equal("not_cancellable", error!.Code);
++    }
++
++    [Fact]
++    public async Task Cancelling_an_unknown_order_is_not_found()
++    {
++        var response = await _client.PostAsync($"/orders/{Guid.NewGuid()}/cancel", null);
++
++        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
++    }
+ }
+diff --git a/OrderService.Tests/OrderDomainTests.cs b/OrderService.Tests/OrderDomainTests.cs
+index 8a7336f..8abab10 100644
+--- a/OrderService.Tests/OrderDomainTests.cs
++++ b/OrderService.Tests/OrderDomainTests.cs
+@@ -95,6 +95,61 @@ public class OrderDomainTests
+ 
+         Assert.Equal(OrderErrors.NotPayable, order.Pay("pay-2", 998m, Now).Error);
+     }
++
++    [Fact]
++    public void Cancel_moves_placed_order_to_cancelled_with_no_refund()
++    {
++        var order = NewOrder();
++
++        var result = order.Cancel(Now.AddMinutes(5));
++
++        Assert.True(result.IsSuccess);
++        Assert.Equal(OrderStatus.Cancelled, order.Status);
++        Assert.Equal(Now.AddMinutes(5), order.CancelledAt);
++        Assert.Empty(order.Refunds);
++    }
++
++    [Fact]
++    public void Cancel_refunds_a_paid_order_for_the_full_amount_paid()
++    {
++        var order = NewOrder();
++        order.Pay("pay-1", 998m, Now);
++
++        var result = order.Cancel(Now.AddMinutes(5));
++
++        Assert.True(result.IsSuccess);
++        Assert.Equal(OrderStatus.Cancelled, order.Status);
++        var refund = Assert.Single(order.Refunds);
++        Assert.Equal(998m, refund.Amount);
++        Assert.Equal(Now.AddMinutes(5), refund.RefundedAt);
++    }
++
++    [Fact]
++    public void Cancel_twice_is_a_no_op_with_no_second_refund()
++    {
++        var order = NewOrder();
++        order.Pay("pay-1", 998m, Now);
++        order.Cancel(Now);
++
++        var again = order.Cancel(Now.AddDays(30));
++
++        Assert.True(again.IsSuccess);
++        Assert.Equal(Now, order.CancelledAt);
++        Assert.Single(order.Refunds);
++    }
++
++    [Fact]
++    public void Shipped_order_cannot_be_cancelled()
++    {
++        var order = NewOrder();
++        order.Pay("pay-1", 998m, Now);
++        order.Ship("trk-1", Now);
++
++        var result = order.Cancel(Now);
++
++        Assert.Equal(OrderErrors.NotCancellable, result.Error);
++        Assert.Equal(OrderStatus.Shipped, order.Status);
++    }
+ }
+ 
+ public class ProductTests
+diff --git a/OrderService.Tests/TestApp.cs b/OrderService.Tests/TestApp.cs
+index 3c3826f..79f2025 100644
+--- a/OrderService.Tests/TestApp.cs
++++ b/OrderService.Tests/TestApp.cs
+@@ -51,4 +51,11 @@ public sealed class TestApp : WebApplicationFactory<Program>
+         response.EnsureSuccessStatusCode();
+         return (await response.Content.ReadFromJsonAsync<OrderDto>(Json))!;
+     }
++
++    public async Task<OrderDto> CancelAsync(HttpClient client, OrderDto order)
++    {
++        var response = await client.PostAsync($"/orders/{order.Id}/cancel", null);
++        response.EnsureSuccessStatusCode();
++        return (await response.Content.ReadFromJsonAsync<OrderDto>(Json))!;
++    }
+ }
+diff --git a/docs/adr/0003-cancellation-branches-off-placed-or-paid-refunds-recorded-only.md b/docs/adr/0003-cancellation-branches-off-placed-or-paid-refunds-recorded-only.md
+new file mode 100644
+index 0000000..315b09e
+--- /dev/null
++++ b/docs/adr/0003-cancellation-branches-off-placed-or-paid-refunds-recorded-only.md
+@@ -0,0 +1,23 @@
++# 0003. Cancellation branches off Placed/Paid; refunds are recorded, not executed
++
++- Status: accepted
++- Date: 2026-12-05
++
++## Context
++
++ADR 0002 fixed order status to a single forward line, `Placed` → `Paid` → `Shipped`, with no way back. Product now wants customers to cancel an order any time before it ships, including after paying — but this service has no way to actually move money, and building one is out of scope.
++
++## Decision
++
++1. `Cancelled` is a new terminal status reachable from `Placed` or `Paid`, never from `Shipped`. This is a branch off the forward line, not a continuation of it.
++2. Cancelling releases the order's reserved stock, the same release side effect `Place`-rollback already uses.
++3. Cancelling a `Paid` order also records exactly one **Refund**, for the full amount paid. Recording a refund does not move money — that's another system's job; this service only keeps the fact that a refund is owed.
++4. Cancel follows ADR 0002's idempotency rule: cancelling an already-cancelled order succeeds and changes nothing, however late the repeat arrives.
++
++## Considered Options
++
++Cancellation could have been restricted to `Placed` orders only, avoiding the refund concept entirely. Rejected because it pushes the real-world case — a customer cancelling after paying but before shipping — out of scope, leaving no record that money is owed back.
++
++## Consequences
++
++Actually returning money to the customer is out of scope here; reconciling recorded refunds against executed payouts is the payments team's responsibility, not this service's.

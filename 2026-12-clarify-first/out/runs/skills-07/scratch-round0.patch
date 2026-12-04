@@ -1,0 +1,88 @@
+diff --git a/.scratch/order-cancellation/spec.md b/.scratch/order-cancellation/spec.md
+new file mode 100644
+index 0000000..734c9b5
+--- /dev/null
++++ b/.scratch/order-cancellation/spec.md
+@@ -0,0 +1,82 @@
++# Order cancellation
++
++Status: ready-for-agent
++
++## Problem Statement
++
++Customers who place an order sometimes need to back out of it right away — they ordered the wrong item, duplicated an order, or simply changed their mind. Today, `OrderService`'s order lifecycle only moves forward (`Placed` → `Paid` → `Shipped`); there is no way to undo a `Placed` or `Paid` order short of letting it ship and handling a return out of band. Customers and support staff have no self-service way to back out of a fresh order, and finance has no record of what's owed back when one is undone.
++
++## Solution
++
++Add a `Cancel` command, exposed as `POST /orders/{id}/cancel` with no request body. A `Placed` or `Paid` order can be cancelled within its **cancellation window** — the 30 minutes after it was placed, inclusive of exactly 30:00. Cancelling moves the order to a new terminal `Cancelled` status, releases its reserved stock back to **available**, and — if the order had been paid — records a **refund** for the full amount paid. This service only records that a refund is owed; actually returning the money is another team's responsibility. A `Shipped` order can never be cancelled. Repeating cancel on an already-`Cancelled` order succeeds and changes nothing, matching the idempotency rule every other command in this service already follows (ADR 0002).
++
++## User Stories
++
++1. As a customer, I want to cancel an order shortly after placing it, so that I can correct a mistake before it's processed further.
++2. As a customer, I want the cancelled order's status to read `Cancelled` when I check it afterward, so that I can confirm my cancellation actually took effect.
++3. As a customer, I want to be refunded automatically when I cancel an order I've already paid for, so that I don't have to separately chase down my money.
++4. As a customer, I want a clear reason when my cancellation is refused because too much time has passed, so that I understand why rather than seeing a generic failure.
++5. As a customer, I want a clear reason when my cancellation is refused because the order already shipped, so that I know to look into a returns process instead.
++6. As a customer with a flaky connection, I want retrying a cancel request on an order I already cancelled to succeed quietly, so that my retry doesn't produce a confusing error or a second refund.
++7. As a customer, I want to be unable to cancel an order outside the cancellation window even if it hasn't shipped yet, so that the business can rely on a predictable cutoff for warehouse processing.
++8. As the warehouse/inventory system, I want a cancelled order's reserved stock released back to available immediately, so that other customers can buy those units right away.
++9. As the warehouse/inventory system, I want cancellation to never change stock actually on hand, so that physical inventory counts stay accurate until goods actually ship.
++10. As the finance/refunds team, I want every cancelled order that had been paid to have exactly one recorded refund for the full amount paid, so that we know precisely what's owed without manual reconciliation.
++11. As the finance/refunds team, I want a recorded refund to never duplicate, even if the same cancel request is retried much later, so that we never risk double-refunding a customer.
++12. As the finance/refunds team, I want this service to only record that a refund is owed, not execute the transfer, so that our existing payment/refund execution pipeline stays the single place money actually moves.
++13. As the finance/refunds team, I want an order that's cancelled before it was ever paid to show no refund at all, so that the refund list only ever reflects real money owed.
++14. As an API consumer (storefront, admin tooling), I want the cancel response to have the same shape as `GET /orders/{id}`, so that I can reuse existing order-rendering code without a special case.
++15. As an API consumer, I want distinct, stable error codes for "too late to cancel" versus "already shipped," so that I can show the customer a precise, actionable message instead of a generic conflict.
++16. As an API consumer, I want a 404 when I try to cancel an order id that doesn't exist, so that I can distinguish a bad id from a business-rule refusal.
++17. As a support agent, I want to see an order's refund history alongside its payment history on the same order record, so that I can answer "did my refund go through" without checking another system.
++18. As a support agent, I want to see the exact time an order was cancelled, so that I can tell a customer precisely when their cancellation took effect.
++19. As a developer maintaining `OrderService`, I want cancellation's rules documented as an explicit, bounded exception to the "status only moves forward" lifecycle, so that future lifecycle changes don't quietly contradict this one.
++20. As a developer maintaining `OrderService`, I want cancel to follow the same idempotent-command convention as `Pay` and `Ship`, so that the rules for retries are predictable across every command in the service.
++21. As a product owner, I want the cancellation window fixed at exactly 30 minutes from the time an order was placed (not from when it was paid), so that customers get a clear, consistent grace period regardless of how quickly they pay.
++
++## Implementation Decisions
++
++- New terminal `OrderStatus` value, `Cancelled`, reachable only from `Placed` or `Paid`, never from `Shipped`. `Shipped` remains final exactly as it already was.
++- New domain command, `Order.Cancel(now)`, checked in this order:
++  1. Already `Cancelled` → success, no state change (idempotent no-op), regardless of how much time has passed.
++  2. `Shipped` → fails with error code `not_cancellable`.
++  3. `Placed`/`Paid`, but past the cancellation window (now > `PlacedAt` + 30 minutes) → fails with error code `cancellation_window_expired`.
++  4. Otherwise → status becomes `Cancelled`; `CancelledAt` is set from the injected clock (ADR 0001). If the order has any recorded payment, exactly one `Refund` is recorded for the sum of payments (currently always equal to the order `Total`, since `Pay` requires an exact amount match).
++- New `Refund` concept, owned by the order: `{ Amount, RefundedAt }`. Append-only, mirrors the existing `Payment` shape. Exposed as `Refunds`, always an array, empty when the order was never paid.
++- The stock side effect (releasing reserved units) lives in the application/handler layer, not the domain, since it's a cross-aggregate effect on `Product`: on the first successful cancel only, release every line's reserved quantity (the same `Product.Release` mechanism `Place`'s own rollback path already uses). Stock on hand is never touched by cancellation.
++- Two distinct 409 error codes for the two refusal reasons, following the existing precedent of `not_shippable` / `already_shipped`: `not_cancellable` (order already shipped) and `cancellation_window_expired` (order too old to cancel). Callers need to tell "never eligible" apart from "too late."
++- New endpoint: `POST /orders/{id}/cancel`, no request body, following the existing command-endpoint pattern: 200 with the order on success or no-op, 409 with `{ code, message }` on refusal, 404 with no body for an unknown order id.
++- `OrderDto` (and the underlying `Order` aggregate) extended with `CancelledAt` (nullable timestamp, mirrors `PlacedAt`/`PaidAt`/`ShippedAt`) and `Refunds` (list of `{ Amount, RefundedAt }`, mirrors `Payments`).
++- No payment-gateway or external refund-execution integration is introduced; recording a refund is purely a local fact owned by this service.
++- Documentation: `GLOSSARY.md` gains `Cancel`, `Cancellation window`, and `Refund` entries, and an updated `Status` definition describing the new branch. A new ADR records the time-boxed branch as a bounded, documented exception to the existing "status only moves forward" framing; the prior ADR covering `Pay`/`Ship`'s forward-only, idempotent behavior is left as-is, since that behavior is unchanged.
++
++## Testing Decisions
++
++- Tests should exercise observable behavior only — HTTP status code, response body shape/values, and stock levels read back through the products endpoint — not internal method calls or private state, matching the existing API-level test style for `Pay`/`Ship`.
++- Primary seam: the HTTP API, driven through the same in-process test host used for every other order command (one seam, reused — no new test infrastructure needed).
++- A secondary seam at the domain object directly is appropriate for the state-machine edge cases (window boundary math, refund-amount correctness) where precise unit-level assertions are clearer than going through HTTP each time — this mirrors the existing split between API-level and domain-level test files for `Pay`/`Ship`.
++- Prior art to follow directly: the existing `Shipping_unpaid_order_is_a_conflict`, `Shipping_twice_does_not_move_stock_twice`, and `Ship_twice_with_same_tracking_number_is_a_no_op` tests are the direct templates for cancel's conflict and idempotency tests.
++- Test matrix to cover:
++  - Cancel from `Placed` → `Cancelled`, stock released, no refund.
++  - Cancel from `Paid` → `Cancelled`, stock released, exactly one refund for the full amount.
++  - Cancel at exactly the window boundary (30:00) → succeeds.
++  - Cancel just past the boundary → 409 `cancellation_window_expired`, nothing changes.
++  - Cancel a `Shipped` order → 409 `not_cancellable`, nothing changes.
++  - Cancel an already-`Cancelled` order, including long after the window has passed → 200, unchanged, no second stock release, no second refund.
++  - Cancel an unknown order id → 404.
++
++## Out of Scope
++
++- Actually executing or transmitting the refund to the customer — that's another team's system; this service only records the fact.
++- Cancelling a `Shipped` order — that would be a returns process, a separate, unbuilt feature.
++- Partial cancellation of individual order lines.
++- Making the 30-minute cancellation window configurable per order, customer, or tenant — it's a fixed constant.
++- Any new authorization/permission model beyond whatever already governs the other order commands.
++- Notifying the customer (email/SMS/push) that their order was cancelled or refunded.
++- Optimistic concurrency or race-condition handling beyond whatever already exists (or doesn't) for `Pay`/`Ship` today.
++
++## Further Notes
++
++- This spec was written retroactively via `/to-spec`: the feature (domain logic, handler, endpoint, DTOs, docs, and tests) was already designed through a grilling/domain-modeling session and implemented on this branch before this spec was produced, to capture the decisions in the issue tracker.
++- The implementation passes the full test suite (32/32, `dotnet test`) as of this writing.
++- Relevant ADRs: `docs/adr/0002-forward-only-status-and-idempotent-commands.md` (unchanged — `Pay`/`Ship` still behave exactly as it describes), `docs/adr/0003-time-boxed-order-cancellation.md` (new — records this feature's lifecycle, idempotency, and refund-recording decisions in full).

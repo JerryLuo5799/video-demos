@@ -1,0 +1,85 @@
+diff --git a/.scratch/order-cancellation/spec.md b/.scratch/order-cancellation/spec.md
+new file mode 100644
+index 0000000..3473d3c
+--- /dev/null
++++ b/.scratch/order-cancellation/spec.md
+@@ -0,0 +1,79 @@
++# Order cancellation
++
++Status: ready-for-agent
++
++## Problem Statement
++
++Once an order is placed, OrderService today only lets it move forward: it can be paid, then shipped. There is no way for a caller to stop an order that was placed by mistake or is no longer wanted before it progresses. Until someone pays or ships it (or never does), its stock stays reserved indefinitely, and callers have no way to signal "this order is void."
++
++## Solution
++
++Add `POST /orders/{id}/cancel` (no request body) to OrderService. It moves a `Placed` order to a new terminal `Cancelled` status and releases its reserved stock back to availability. The command follows the same conventions as `pay`/`ship` (ADR 0002): repeating cancel on an already-cancelled order succeeds as a no-op (`200`); cancelling an order that is `Paid` or `Shipped` is a `409` with a stable error code; cancelling an unknown order is `404`. On success the response is `200` with the same `OrderDto` shape as `GET /orders/{id}`, with `Status: Cancelled`.
++
++## User Stories
++
++1. As an order-placing customer, I want to cancel an order I placed by mistake, so that I'm not charged or shipped something I don't want.
++2. As an order-placing customer, I want the cancel endpoint to tell me clearly when an order can no longer be cancelled, so that I understand why my request was rejected.
++3. As a caller integrating with OrderService, I want `POST /orders/{id}/cancel` to require no request body, so that cancelling is a simple, parameterless call.
++4. As a caller, I want a successful cancellation to return `200` with the same `OrderDto` shape as `GET /orders/{id}`, so that I can reuse existing response-parsing logic.
++5. As a caller, I want the cancelled order's `Status` field to read `Cancelled`, so that I can distinguish it from `Placed`, `Paid`, and `Shipped` orders.
++6. As a caller retrying a timed-out cancel request, I want a repeated cancel on an already-cancelled order to return `200` rather than an error, so that network retries are safe (ADR 0002 idempotency).
++7. As a caller, I want cancelling a `Paid` order to return `409` with a stable `code`, so that my client can detect the conflict without parsing free-text messages.
++8. As a caller, I want cancelling a `Shipped` order to return `409`, so that the system enforces ADR 0002's rule that a shipped order is final.
++9. As a caller, I want the `409` body to contain `{ code, message }` matching the shape used by the existing `pay`/`ship` conflicts, so that my error-handling code is uniform across commands.
++10. As a caller, I want cancelling an order that doesn't exist to return `404`, matching `GET /orders/{id}`'s behavior for unknown orders.
++11. As a warehouse/stock operator, I want cancelling a `Placed` order to release its reserved stock back to `Available`, so that cancelled orders don't permanently lock inventory.
++12. As a warehouse/stock operator, I want a retried cancel (already-cancelled order) to not release stock a second time, so that `Available`/`Reserved` counts stay correct under retries.
++13. As a developer extending OrderService, I want the new `not_cancellable` error code to follow the existing `not_payable`/`not_shippable` naming convention, so that error codes stay predictable across commands.
++14. As a developer, I want the order entity to record `CancelledAt`, consistent with `PlacedAt`/`PaidAt`/`ShippedAt`, so that the full lifecycle timeline is auditable.
++15. As a developer reading `GLOSSARY.md`, I want `Cancel`/`Cancelled` defined alongside the other order-lifecycle terms, so that the vocabulary stays complete and consistent.
++16. As a developer reading the ADRs, I want ADR 0002's forward-only description reconciled with the new `Cancelled` terminal state, so that the decision record doesn't contradict the code.
++17. As a future maintainer, I want it documented that cancellation does not touch payments or issue refunds, so that nobody assumes `Cancel` on a `Paid` order is safe to add without first designing a refund mechanism.
++
++## Implementation Decisions
++
++- New endpoint: `POST /orders/{id:guid}/cancel`, added to `OrderEndpoints.MapOrderEndpoints`, dispatched through the same `ApiErrors.ToResult` helper as `pay`/`ship`. No request record needed.
++- New handler method `OrderHandlers.CancelAsync(Guid id)`, mirroring `PayAsync`/`ShipAsync`: load the order, call the new `Order.Cancel(now)` domain method, release stock only the first time it succeeds, save, return `OrderDto`.
++- New domain method `Order.Cancel(DateTimeOffset now)` on `Order`, returning `DomainResult`, with the same guard order as `Pay`/`Ship`:
++  - If `Status == OrderStatus.Cancelled` already: no-op, `DomainResult.Ok()`.
++  - If `Status != OrderStatus.Placed` (i.e. `Paid` or `Shipped`): `DomainResult.Fail(OrderErrors.NotCancellable)`.
++  - Otherwise: set `Status = OrderStatus.Cancelled`, `CancelledAt = now`, `DomainResult.Ok()`.
++- `OrderStatus` gains a new member: `Cancelled`. It is reachable only from `Placed`, and is terminal — no transitions out of it, the same way `Shipped` is terminal.
++- `Order` gains a `DateTimeOffset? CancelledAt` property, set only by `Cancel`.
++- New error in `OrderErrors`: `NotCancellable` → `new("not_cancellable", "Only placed orders can be cancelled.")`, following the existing static-field convention in `DomainResult.cs`.
++- Stock release: `OrderHandlers.CancelAsync` mirrors `ShipAsync`'s "only the first time" pattern — check the order's status before calling `Order.Cancel` (like `ShipAsync`'s `wasShipped` check), and only when it was `Placed` (not already `Cancelled`), load the order's `Product` rows by SKU and call `products[line.Sku].Release(line.Quantity)` for each line — the same lookup pattern `PlaceAsync`/`ShipAsync` already use.
++- No changes to `Payment` handling: cancellation is only reachable from `Placed`, where no payment has been recorded yet, so no refund/reversal logic is needed or introduced.
++- `OrderDto` gains `CancelledAt` (nullable), appended consistently with the other `*At` fields, surfaced by both `GET /orders/{id}` and the cancel endpoint's response.
++- Domain documentation: `GLOSSARY.md`'s Orders section and ADR 0002 both currently describe the lifecycle as strictly `Placed → Paid → Shipped`. Both need updating to describe `Cancelled` as a terminal state reachable only from `Placed`, without weakening the existing "once shipped, final" rule. Recommended as a follow-up via the domain-modeling skill, not written inline as part of this spec.
++
++## Testing Decisions
++
++- Good tests here assert external, observable behavior only: HTTP status code, response body shape/fields, and `Available`/`OnHand`/`Reserved` as observed through the existing `GET /products/{sku}` endpoint — never internal fields or private state.
++- Primary seam: HTTP, in `OrderService.Tests/OrderApiTests.cs`, exactly like the existing `Paying_*`/`Shipping_*` tests. Add a `CancelAsync` helper to `TestApp.cs` mirroring `PayAsync`/`ShipAsync` (`POST /orders/{id}/cancel`, assert success, deserialize `OrderDto`).
++- Cases to cover at the HTTP seam (prior art: `Shipping_commits_the_reservation`, `Shipping_twice_does_not_move_stock_twice`, `Shipping_unpaid_order_is_a_conflict`, `Unknown_order_is_not_found`):
++  - Cancelling a `Placed` order returns `200`, `Status == Cancelled`, `CancelledAt` set, and reserved stock is released (`Available` back to its pre-reservation value via `GET /products/{sku}`).
++  - Cancelling an already-cancelled order a second time returns `200` and does not release stock twice (`Available` unchanged on the second call).
++  - Cancelling a `Paid` order returns `409` with `error.Code == "not_cancellable"`.
++  - Cancelling a `Shipped` order returns `409` with `error.Code == "not_cancellable"`.
++  - Cancelling an unknown order ID returns `404`.
++- Secondary seam: domain-level, in `OrderService.Tests/OrderDomainTests.cs`, mirroring `Ship_requires_paid_order`/`Ship_twice_with_same_tracking_number_is_a_no_op`/`Shipped_order_cannot_be_paid_again`:
++  - `Order.Cancel` on a `Placed` order succeeds and sets `Status`/`CancelledAt`.
++  - `Order.Cancel` on an already-`Cancelled` order is a no-op success.
++  - `Order.Cancel` on a `Paid` or `Shipped` order fails with `OrderErrors.NotCancellable`.
++  - A `Cancelled` order cannot subsequently be paid or shipped (mirrors `Shipped_order_cannot_be_paid_again`).
++- No new seams are introduced; this reuses the two existing test classes/levels already used for `Pay`/`Ship`.
++
++## Out of Scope
++
++- Cancelling a `Paid` order, and any associated refund/payment-reversal logic (no such concept exists in the codebase today; introducing one is a separate, larger decision).
++- Cancelling a `Shipped` order ("un-shipping") — explicitly ruled out by ADR 0002 after a prior incident corrupted stock.
++- A reason/comment field on cancellation (the endpoint takes no request body).
++- Notifications, webhooks, or events fired on cancellation.
++- Authorization/permission checks on who may cancel an order (no such checks exist on `Pay`/`Ship` today either).
++- Updating `GLOSSARY.md` / ADR 0002 content itself (flagged as a follow-up for the domain-modeling skill, not written as part of this spec).
++
++## Further Notes
++
++- The decisions above (cancellable only from `Placed`; idempotent re-cancel as `200`; error code `not_cancellable`; added `CancelledAt`) were presented as recommendations during the initial design discussion and were not contested before this spec was requested.
++- `GLOSSARY.md`'s existing definition of "Release" — "give reserved units back to available when an order no longer needs them" — already anticipates this use case, suggesting cancellation-driven release is consistent with current domain intent rather than a new concept being introduced.
++- `triage-labels.md` (referenced by `docs/agents/issue-tracker.md` for valid `Status:` role strings) does not exist in this repo yet. The `ready-for-agent` status above is applied as named by the to-spec skill, but hasn't been validated against a label vocabulary file — run `/setup-matt-pocock-skills` to provision it if stricter validation is needed.

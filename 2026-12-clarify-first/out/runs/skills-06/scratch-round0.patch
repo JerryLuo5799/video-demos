@@ -1,0 +1,545 @@
+diff --git a/.scratch/diff.patch b/.scratch/diff.patch
+new file mode 100644
+index 0000000..74d8109
+--- /dev/null
++++ b/.scratch/diff.patch
+@@ -0,0 +1,453 @@
++diff --git a/.scratch/order-cancellation/spec.md b/.scratch/order-cancellation/spec.md
++new file mode 100644
++index 0000000..a68b472
++--- /dev/null
+++++ b/.scratch/order-cancellation/spec.md
++@@ -0,0 +1,80 @@
+++# Order cancellation
+++
+++Status: ready-for-agent
+++
+++## Problem Statement
+++
+++A customer sometimes changes their mind right after placing an order — before it's been paid, or shortly after. Today OrderService gives them no way to call that off: once an order is `Placed`, it can only move forward through `Paid` and `Shipped`. Support has no supported path to undo an order either.
+++
+++## Solution
+++
+++Add a `Cancel` command to `OrderService`: `POST /orders/{id}/cancel`, no request body. A `Placed` or `Paid` order can be cancelled within 30 minutes of being placed (exactly 30 minutes still counts). Cancelling releases the order's reserved stock back to available; if the order had been paid, cancelling also records a refund for the full amount paid, so another team can action the actual money movement. A `Shipped` order, or any cancel request arriving after the 30-minute window, is refused with 409. Repeating a cancel on an already-`Cancelled` order succeeds (200) and changes nothing, however late the repeat arrives.
+++
+++## User Stories
+++
+++1. As a customer, I want to cancel an order I just placed, so that I'm not charged or shipped something I no longer want.
+++2. As a customer, I want to cancel an order I've already paid for, within the cancellation window, so that I can get my money back without contacting support.
+++3. As a customer, I want the order's status to show `Cancelled` immediately after I cancel it, so I have confirmation it worked.
+++4. As a customer, I want my cancel request refused with a clear reason if the order has already shipped, so I understand why I can't cancel it.
+++5. As a customer, I want my cancel request refused with a clear reason if I waited too long, so I understand why I missed the window.
+++6. As a client developer integrating with OrderService, I want distinct error codes for "already shipped" and "cancellation window expired", so I can show the customer an accurate, specific message.
+++7. As a client developer, I want to safely retry a cancel request without worrying about double effects, so that network retries are safe.
+++8. As a client developer, I want the cancel response to have the same shape as `GET /orders/{id}`, so I don't need a separate type to deserialize it.
+++9. As a client developer, I want a 404 when cancelling an order ID that doesn't exist, so I can distinguish "wrong ID" from "can't be cancelled".
+++10. As the warehouse/stock system, I want stock reserved for a cancelled order released back to available, so other customers can buy it.
+++11. As the warehouse/stock system, I want on-hand stock left untouched by a cancellation, so physical inventory counts stay accurate — nothing was ever taken off the shelf.
+++12. As the finance/refund team, I want a refund recorded against the order when a paid order is cancelled, so we know money needs to go back to the customer.
+++13. As the finance/refund team, I want the refund to carry the original payment reference, so we know exactly which payment to reverse.
+++14. As the finance/refund team, I want the refund to carry a timestamp, so we can audit when the cancellation — and the resulting obligation to refund — occurred.
+++15. As the finance/refund team, I want exactly one refund per cancelled order, never duplicated by a retried cancel request, so we never double-refund a customer.
+++16. As a support agent investigating a customer query, I want an order's `refunds` array to be empty when no refund was ever recorded, so I can tell at a glance whether a refund is owed.
+++17. As a developer maintaining OrderService, I want `Cancel` to follow the same idempotent, check-then-mutate-then-touch-stock-once pattern as `Pay` and `Ship`, so the code stays consistent and predictable (ADR 0002).
+++18. As a developer maintaining OrderService, I want the cancellation window boundary computed from the injected `TimeProvider`, so tests can control time precisely and production code never calls `DateTime.Now`/`UtcNow` (ADR 0001).
+++19. As a developer maintaining OrderService, I want an order placed exactly 30 minutes ago to still be cancellable, so the boundary is inclusive and unsurprising.
+++20. As a product owner, I want cancellation scoped to pre-shipment orders only, so we never have to claw back goods already handed to a carrier.
+++21. As a product owner, I want the 30-minute window measured from when the order was placed, not from when it was paid, so a slow payment doesn't reopen or extend the cancellation window.
+++
+++## Implementation Decisions
+++
+++- New endpoint: `POST /orders/{id}/cancel`, no request body, mapped in `OrderEndpoints.cs` alongside `pay`/`ship`, delegating to a new `OrderHandlers.CancelAsync`.
+++- New `OrderStatus` value: `Cancelled`, added to the existing enum (`Placed`, `Paid`, `Shipped`, `Cancelled`). It is a terminal branch reachable only from `Placed` or `Paid`, never from `Shipped`; once `Cancelled`, no further transition is possible.
+++- New domain method `Order.Cancel(now)`, following the existing idempotent-check-first pattern used by `Pay`/`Ship`:
+++  1. If `Status` is already `Cancelled` → success no-op. No new refund, no new stock release, regardless of how much time has passed.
+++  2. Else if `Status` is `Shipped` → fail with a new `not_cancellable` domain error.
+++  3. Else if `now - PlacedAt` is more than 30 minutes → fail with a new `cancellation_window_expired` domain error. The boundary is inclusive: exactly 30 minutes still permits cancellation.
+++  4. Otherwise (`Status` is `Placed` or `Paid`, within the window): if `Status` was `Paid`, record a refund for the order's `Total`, referencing the original payment's reference, timestamped at `now`. Set `Status = Cancelled` and `CancelledAt = now`.
+++- New `DomainError` entries on `OrderErrors`, following the existing flat-string convention: `NotCancellable` (`not_cancellable`) and `CancellationWindowExpired` (`cancellation_window_expired`).
+++- New `Refund` domain record: `Refund(string PaymentReference, decimal Amount, DateTimeOffset RefundedAt)`. `Order` gains an internal collection of refunds (practically at most one) exposed as `IReadOnlyList<Refund> Refunds`, plus a public `DateTimeOffset? CancelledAt`.
+++- `OrderHandlers.CancelAsync(Guid id)`: loads the order; returns `(null, null)` if not found, matching the existing `GetAsync`/`PayAsync`/`ShipAsync` not-found pattern (→ 404). Captures whether the order was already `Cancelled` *before* calling `order.Cancel(clock.GetUtcNow())` — mirroring how `ShipAsync` captures `wasShipped` before calling `order.Ship(...)`. On failure, returns `(null, error)` (→ 409). On success, only if cancellation just took effect for the first time (not a repeat no-op), release every order line's reservation via `Product.Release`, in the same `SaveChanges` as the status change. Note this release happens whenever cancellation first succeeds — whether the order was `Placed` or `Paid` — since stock is reserved at `Place` time regardless of payment status; it is only *committed* (and thus ineligible for release) once `Shipped`.
+++- `OrderDto` gains `DateTimeOffset? CancelledAt` and `IReadOnlyList<RefundDto> Refunds` (always present, an empty list when no refund was recorded). New `RefundDto(string PaymentReference, decimal Amount, DateTimeOffset RefundedAt)`.
+++- `GLOSSARY.md` has already been updated with `Cancel`, `Refund`, and an amended `Status` line (`Placed` → `Paid` → `Shipped`, or `Placed`/`Paid` → `Cancelled`).
+++- This extends ADR 0002's "status only moves forward" model with a new terminal branch. A follow-up ADR documenting this extension (and the 30-minute window) is recommended but intentionally not written as part of this spec — flagged for the user/implementer to author once the design is built.
+++
+++## Testing Decisions
+++
+++- Good tests here assert only externally observable behavior: HTTP status code, response body shape and values, and stock levels (`Available`/`OnHand`) via the existing `/products/{sku}` read — never internal method calls or private state.
+++- All new tests belong in `OrderApiTests.cs` — a single seam, confirmed with the user — using the existing per-scenario `[Fact]` style and `TestApp` helpers (`_app.PlaceAsync`, `_app.PayAsync`, `_app.Clock.Advance(...)`). Add a `CancelAsync(client, order)` helper to `TestApp.cs`, mirroring `PayAsync`/`ShipAsync`.
+++- No `OrderDomainTests.cs` additions for `Order.Cancel` — consolidated to the API seam per discussion with the user, rather than following the dual domain+API testing precedent `Pay`/`Ship` have.
+++- Scenarios to cover, mirroring existing `Pay`/`Ship` test names and structure:
+++  - `Cancelling_a_placed_order_releases_stock_and_sets_status` — status becomes `Cancelled`, `CancelledAt` is set, `Refunds` is empty, `Available` is restored, `OnHand` is unchanged.
+++  - `Cancelling_a_paid_order_records_a_refund_and_releases_stock` — `Refunds` has exactly one item with the correct `PaymentReference`, `Amount`, and `RefundedAt`; stock is released.
+++  - `Cancelling_twice_does_not_release_stock_or_refund_twice` — mirrors `Shipping_twice_does_not_move_stock_twice`: cancel, advance the clock, cancel again; both calls return 200, but stock and `Refunds` only reflect a single cancellation.
+++  - `Cancelling_a_shipped_order_is_a_conflict` — 409, code `not_cancellable`.
+++  - `Cancelling_after_the_window_is_a_conflict` — place, advance the clock past 30 minutes, cancel; 409, code `cancellation_window_expired`.
+++  - `Cancelling_exactly_at_the_window_boundary_succeeds` — advance the clock exactly 30 minutes, cancel succeeds.
+++  - `Cancelling_an_unknown_order_is_not_found` — mirrors `Unknown_order_is_not_found`, 404.
+++
+++## Out of Scope
+++
+++- Actually transmitting refunded money to the customer — handled by another team; this feature only records that a refund is owed.
+++- Cancelling a `Shipped` order, under any circumstance.
+++- A cancellation reason/comment field, or any authorization/actor check on who may cancel.
+++- Partial cancellation of individual order lines.
+++- A configurable cancellation window — 30 minutes is fixed, per the product owner's answer.
+++- Authoring the follow-up ADR extending ADR 0002 — noted as a recommendation, not produced here.
+++
+++## Further Notes
+++
+++- `docs/agents/triage-labels.md` does not exist in this repo, and `.scratch/` did not exist before this spec — this is the first feature directory created under it. The user has been told to run `/setup-matt-pocock-skills` to get the full triage label vocabulary; `ready-for-agent` was applied directly since the `/to-spec` skill names it explicitly.
+++- The 30-minute window is measured from `PlacedAt` only, never from `PaidAt` — a `Paid` order can already be outside the window the moment it's paid, if payment happened late.
+++- The exact error code strings (`not_cancellable`, `cancellation_window_expired`) and the `RefundDto` fields beyond `Amount` (`PaymentReference`, `RefundedAt`) were judgment calls the product owner explicitly delegated ("no requirement, do what you think is reasonable") — flagged here as assumptions, not hard requirements.
++diff --git a/GLOSSARY.md b/GLOSSARY.md
++index a451b1c..a9fa1ed 100644
++--- a/GLOSSARY.md
+++++ b/GLOSSARY.md
++@@ -11,7 +11,9 @@ Every term used in code, API and docs. Use these words; don't invent synonyms.
++ - **Pay**: record a **payment** for the full total. Only a `Placed` order can be paid.
++ - **Payment**: money received for an order, identified by a **payment reference** from the payment provider. Amount always equals the order total.
++ - **Ship**: hand the goods to the carrier with a **tracking number**. Only a `Paid` order can be shipped. Shipping commits the stock reservation.
++-- **Status**: `Placed` → `Paid` → `Shipped`. Status only moves forward (ADR 0002).
+++- **Cancel**: withdraw a `Placed` or `Paid` order, but only within 30 minutes of it being placed; a `Shipped` order can never be cancelled. Cancelling releases any reserved stock. Cancelling a `Paid` order also records a **refund**. Cancelling an already-`Cancelled` order succeeds and changes nothing.
+++- **Refund**: a record that the full amount of a cancelled order's payment is owed back to the customer. Recording a refund does not move money — a separate team is responsible for actually paying it back. A cancelled order has at most one refund.
+++- **Status**: `Placed` → `Paid` → `Shipped`, or `Placed`/`Paid` → `Cancelled`. Status only moves forward (ADR 0002); `Cancelled` is a terminal branch, never reached from `Shipped` and never left once reached.
++ 
++ ## Stock
++ 
++diff --git a/OrderService.Api/Orders/OrderContracts.cs b/OrderService.Api/Orders/OrderContracts.cs
++index 7e7b3d0..0334eac 100644
++--- a/OrderService.Api/Orders/OrderContracts.cs
+++++ b/OrderService.Api/Orders/OrderContracts.cs
++@@ -17,10 +17,12 @@ public sealed record OrderDto(
++     DateTimeOffset PlacedAt,
++     DateTimeOffset? PaidAt,
++     DateTimeOffset? ShippedAt,
+++    DateTimeOffset? CancelledAt,
++     string? TrackingNumber,
++     decimal Total,
++     IReadOnlyList<OrderLineDto> Lines,
++-    IReadOnlyList<PaymentDto> Payments)
+++    IReadOnlyList<PaymentDto> Payments,
+++    IReadOnlyList<RefundDto> Refunds)
++ {
++     public static OrderDto From(Order order) => new(
++         order.Id,
++@@ -29,12 +31,16 @@ public sealed record OrderDto(
++         order.PlacedAt,
++         order.PaidAt,
++         order.ShippedAt,
+++        order.CancelledAt,
++         order.TrackingNumber,
++         order.Total,
++         order.Lines.Select(l => new OrderLineDto(l.Sku, l.Quantity, l.UnitPrice, l.LineTotal)).ToList(),
++-        order.Payments.Select(p => new PaymentDto(p.Reference, p.Amount, p.PaidAt)).ToList());
+++        order.Payments.Select(p => new PaymentDto(p.Reference, p.Amount, p.PaidAt)).ToList(),
+++        order.Refunds.Select(r => new RefundDto(r.PaymentReference, r.Amount, r.RefundedAt)).ToList());
++ }
++ 
++ public sealed record OrderLineDto(string Sku, int Quantity, decimal UnitPrice, decimal LineTotal);
++ 
++ public sealed record PaymentDto(string Reference, decimal Amount, DateTimeOffset PaidAt);
+++
+++public sealed record RefundDto(string PaymentReference, decimal Amount, DateTimeOffset RefundedAt);
++diff --git a/OrderService.Api/Orders/OrderEndpoints.cs b/OrderService.Api/Orders/OrderEndpoints.cs
++index 6104c7e..ecea76b 100644
++--- a/OrderService.Api/Orders/OrderEndpoints.cs
+++++ b/OrderService.Api/Orders/OrderEndpoints.cs
++@@ -26,6 +26,9 @@ public static class OrderEndpoints
++         orders.MapPost("/{id:guid}/ship", async (Guid id, ShipOrderRequest request, OrderHandlers handlers) =>
++             ApiErrors.ToResult(await handlers.ShipAsync(id, request)));
++ 
+++        orders.MapPost("/{id:guid}/cancel", async (Guid id, OrderHandlers handlers) =>
+++            ApiErrors.ToResult(await handlers.CancelAsync(id)));
+++
++         return app;
++     }
++ }
++diff --git a/OrderService.Api/Orders/OrderHandlers.cs b/OrderService.Api/Orders/OrderHandlers.cs
++index bd81cd0..350c01c 100644
++--- a/OrderService.Api/Orders/OrderHandlers.cs
+++++ b/OrderService.Api/Orders/OrderHandlers.cs
++@@ -120,4 +120,34 @@ public sealed class OrderHandlers(OrderDbContext db, TimeProvider clock)
++         await db.SaveChangesAsync();
++         return (OrderDto.From(order), null);
++     }
+++
+++    public async Task<(OrderDto? Order, DomainError? Error)> CancelAsync(Guid id)
+++    {
+++        var order = await db.Orders.FirstOrDefaultAsync(o => o.Id == id);
+++        if (order is null)
+++        {
+++            return (null, null);
+++        }
+++
+++        var wasCancelled = order.Status == OrderStatus.Cancelled;
+++        var result = order.Cancel(clock.GetUtcNow());
+++        if (!result.IsSuccess)
+++        {
+++            return (null, result.Error);
+++        }
+++
+++        // Release the reservation only the first time; cancelling again is a no-op (docs/adr/0002).
+++        if (!wasCancelled)
+++        {
+++            var skus = order.Lines.Select(l => l.Sku).ToList();
+++            var products = await db.Products.Where(p => skus.Contains(p.Sku)).ToDictionaryAsync(p => p.Sku);
+++            foreach (var line in order.Lines)
+++            {
+++                products[line.Sku].Release(line.Quantity);
+++            }
+++        }
+++
+++        await db.SaveChangesAsync();
+++        return (OrderDto.From(order), null);
+++    }
++ }
++diff --git a/OrderService.Domain/DomainResult.cs b/OrderService.Domain/DomainResult.cs
++index 2d4248e..e2d4674 100644
++--- a/OrderService.Domain/DomainResult.cs
+++++ b/OrderService.Domain/DomainResult.cs
++@@ -32,6 +32,12 @@ public static class OrderErrors
++ 
++     public static readonly DomainError AlreadyShipped =
++         new("already_shipped", "The order has already been shipped with a different tracking number.");
+++
+++    public static readonly DomainError NotCancellable =
+++        new("not_cancellable", "Shipped orders cannot be cancelled.");
+++
+++    public static readonly DomainError CancellationWindowExpired =
+++        new("cancellation_window_expired", "The order can no longer be cancelled; the cancellation window has passed.");
++ }
++ 
++ public static class StockErrors
++diff --git a/OrderService.Domain/Order.cs b/OrderService.Domain/Order.cs
++index 5752de0..ae4e48b 100644
++--- a/OrderService.Domain/Order.cs
+++++ b/OrderService.Domain/Order.cs
++@@ -1,13 +1,17 @@
++ namespace OrderService.Domain;
++ 
++ /// <summary>
++-/// Order lifecycle: Placed → Paid → Shipped. Status only moves forward (see docs/adr/0002).
+++/// Order lifecycle: Placed → Paid → Shipped, or Placed/Paid → Cancelled. Status only moves forward
+++/// (see docs/adr/0002); Cancelled is a terminal branch, never reached from Shipped.
++ /// Every command is idempotent: repeating a command that already took effect succeeds without changing anything.
++ /// </summary>
++ public sealed class Order
++ {
+++    private static readonly TimeSpan CancellationWindow = TimeSpan.FromMinutes(30);
+++
++     private readonly List<OrderLine> _lines = [];
++     private readonly List<Payment> _payments = [];
+++    private readonly List<Refund> _refunds = [];
++ 
++     private Order()
++     {
++@@ -26,12 +30,16 @@ public sealed class Order
++ 
++     public DateTimeOffset? ShippedAt { get; private set; }
++ 
+++    public DateTimeOffset? CancelledAt { get; private set; }
+++
++     public string? TrackingNumber { get; private set; }
++ 
++     public IReadOnlyList<OrderLine> Lines => _lines;
++ 
++     public IReadOnlyList<Payment> Payments => _payments;
++ 
+++    public IReadOnlyList<Refund> Refunds => _refunds;
+++
++     public decimal Total => _lines.Sum(l => l.LineTotal);
++ 
++     public static (Order? Order, DomainError? Error) Place(
++@@ -104,6 +112,37 @@ public sealed class Order
++         TrackingNumber = trackingNumber;
++         return DomainResult.Ok();
++     }
+++
+++    /// <summary>
+++    /// Cancels the order. Only a Placed or Paid order can be cancelled, and only within
+++    /// <see cref="CancellationWindow"/> of being placed. Cancelling again is a no-op.
+++    /// </summary>
+++    public DomainResult Cancel(DateTimeOffset now)
+++    {
+++        if (Status == OrderStatus.Cancelled)
+++        {
+++            return DomainResult.Ok();
+++        }
+++
+++        if (Status == OrderStatus.Shipped)
+++        {
+++            return DomainResult.Fail(OrderErrors.NotCancellable);
+++        }
+++
+++        if (now - PlacedAt > CancellationWindow)
+++        {
+++            return DomainResult.Fail(OrderErrors.CancellationWindowExpired);
+++        }
+++
+++        if (Status == OrderStatus.Paid)
+++        {
+++            _refunds.Add(new Refund(_payments[0].Reference, Total, now));
+++        }
+++
+++        Status = OrderStatus.Cancelled;
+++        CancelledAt = now;
+++        return DomainResult.Ok();
+++    }
++ }
++ 
++ public enum OrderStatus
++@@ -111,6 +150,7 @@ public enum OrderStatus
++     Placed,
++     Paid,
++     Shipped,
+++    Cancelled,
++ }
++ 
++ public sealed record OrderLine(string Sku, int Quantity, decimal UnitPrice)
++@@ -119,3 +159,5 @@ public sealed record OrderLine(string Sku, int Quantity, decimal UnitPrice)
++ }
++ 
++ public sealed record Payment(string Reference, decimal Amount, DateTimeOffset PaidAt);
+++
+++public sealed record Refund(string PaymentReference, decimal Amount, DateTimeOffset RefundedAt);
++diff --git a/OrderService.Infrastructure/OrderDbContext.cs b/OrderService.Infrastructure/OrderDbContext.cs
++index 25b06ce..bdb390f 100644
++--- a/OrderService.Infrastructure/OrderDbContext.cs
+++++ b/OrderService.Infrastructure/OrderDbContext.cs
++@@ -36,6 +36,15 @@ public sealed class OrderDbContext(DbContextOptions<OrderDbContext> options) : D
++                 payment.HasKey("Id");
++             });
++             order.Navigation(o => o.Payments).HasField("_payments");
+++
+++            order.OwnsMany(o => o.Refunds, refund =>
+++            {
+++                refund.ToTable("Refunds");
+++                refund.WithOwner().HasForeignKey("OrderId");
+++                refund.Property<int>("Id");
+++                refund.HasKey("Id");
+++            });
+++            order.Navigation(o => o.Refunds).HasField("_refunds");
++         });
++ 
++         modelBuilder.Entity<Product>(product =>
++diff --git a/OrderService.Tests/OrderApiTests.cs b/OrderService.Tests/OrderApiTests.cs
++index a59c91c..5abd3c6 100644
++--- a/OrderService.Tests/OrderApiTests.cs
+++++ b/OrderService.Tests/OrderApiTests.cs
++@@ -114,4 +114,101 @@ public class OrderApiTests : IDisposable
++ 
++         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
++     }
+++
+++    [Fact]
+++    public async Task Cancelling_an_unknown_order_is_not_found()
+++    {
+++        var response = await _client.PostAsync($"/orders/{Guid.NewGuid()}/cancel", null);
+++
+++        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+++    }
+++
+++    [Fact]
+++    public async Task Cancelling_a_placed_order_releases_stock_and_sets_status()
+++    {
+++        var order = await _app.PlaceAsync(_client, (SeedData.Keyboard, 2));
+++
+++        var cancelled = await _app.CancelAsync(_client, order);
+++
+++        Assert.Equal(OrderStatus.Cancelled, cancelled.Status);
+++        Assert.Equal(TestApp.Start, cancelled.CancelledAt);
+++        Assert.Empty(cancelled.Refunds);
+++        var keyboard = await ProductAsync(SeedData.Keyboard);
+++        Assert.Equal(20, keyboard.OnHand);
+++        Assert.Equal(20, keyboard.Available);
+++    }
+++
+++    [Fact]
+++    public async Task Cancelling_a_paid_order_records_a_refund_and_releases_stock()
+++    {
+++        var order = await _app.PlaceAsync(_client, (SeedData.Keyboard, 2));
+++        order = await _app.PayAsync(_client, order, "pay-1");
+++
+++        var cancelled = await _app.CancelAsync(_client, order);
+++
+++        Assert.Equal(OrderStatus.Cancelled, cancelled.Status);
+++        var refund = Assert.Single(cancelled.Refunds);
+++        Assert.Equal("pay-1", refund.PaymentReference);
+++        Assert.Equal(order.Total, refund.Amount);
+++        Assert.Equal(TestApp.Start, refund.RefundedAt);
+++        var keyboard = await ProductAsync(SeedData.Keyboard);
+++        Assert.Equal(20, keyboard.OnHand);
+++        Assert.Equal(20, keyboard.Available);
+++    }
+++
+++    [Fact]
+++    public async Task Cancelling_twice_does_not_release_stock_or_refund_twice()
+++    {
+++        var order = await _app.PlaceAsync(_client, (SeedData.Keyboard, 2));
+++        order = await _app.PayAsync(_client, order, "pay-1");
+++        await _app.CancelAsync(_client, order);
+++        _app.Clock.Advance(TimeSpan.FromMinutes(5));
+++
+++        var again = await _app.CancelAsync(_client, order);
+++
+++        Assert.Equal(OrderStatus.Cancelled, again.Status);
+++        Assert.Equal(TestApp.Start, again.CancelledAt);
+++        Assert.Single(again.Refunds);
+++        var keyboard = await ProductAsync(SeedData.Keyboard);
+++        Assert.Equal(20, keyboard.OnHand);
+++        Assert.Equal(20, keyboard.Available);
+++    }
+++
+++    [Fact]
+++    public async Task Cancelling_a_shipped_order_is_a_conflict()
+++    {
+++        var order = await _app.PlaceAsync(_client, (SeedData.Keyboard, 2));
+++        order = await _app.PayAsync(_client, order);
+++        order = await _app.ShipAsync(_client, order);
+++
+++        var response = await _client.PostAsync($"/orders/{order.Id}/cancel", null);
+++
+++        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+++        var error = await response.Content.ReadFromJsonAsync<ErrorResponse>(TestApp.Json);
+++        Assert.Equal("not_cancellable", error!.Code);
+++    }
+++
+++    [Fact]
+++    public async Task Cancelling_after_the_window_is_a_conflict()
+++    {
+++        var order = await _app.PlaceAsync(_client, (SeedData.Keyboard, 2));
+++        _app.Clock.Advance(TimeSpan.FromMinutes(30) + TimeSpan.FromSeconds(1));
+++
+++        var response = await _client.PostAsync($"/orders/{order.Id}/cancel", null);
+++
+++        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+++        var error = await response.Content.ReadFromJsonAsync<ErrorResponse>(TestApp.Json);
+++        Assert.Equal("cancellation_window_expired", error!.Code);
+++    }
+++
+++    [Fact]
+++    public async Task Cancelling_exactly_at_the_window_boundary_succeeds()
+++    {
+++        var order = await _app.PlaceAsync(_client, (SeedData.Keyboard, 2));
+++        _app.Clock.Advance(TimeSpan.FromMinutes(30));
+++
+++        var cancelled = await _app.CancelAsync(_client, order);
+++
+++        Assert.Equal(OrderStatus.Cancelled, cancelled.Status);
+++    }
++ }
++diff --git a/OrderService.Tests/TestApp.cs b/OrderService.Tests/TestApp.cs
++index 3c3826f..79f2025 100644
++--- a/OrderService.Tests/TestApp.cs
+++++ b/OrderService.Tests/TestApp.cs
++@@ -51,4 +51,11 @@ public sealed class TestApp : WebApplicationFactory<Program>
++         response.EnsureSuccessStatusCode();
++         return (await response.Content.ReadFromJsonAsync<OrderDto>(Json))!;
++     }
+++
+++    public async Task<OrderDto> CancelAsync(HttpClient client, OrderDto order)
+++    {
+++        var response = await client.PostAsync($"/orders/{order.Id}/cancel", null);
+++        response.EnsureSuccessStatusCode();
+++        return (await response.Content.ReadFromJsonAsync<OrderDto>(Json))!;
+++    }
++ }
++diff --git a/README.md b/README.md
++index 2762647..b38dbaa 100644
++--- a/README.md
+++++ b/README.md
++@@ -25,5 +25,6 @@ dotnet run --project OrderService.Api
++ | GET | `/orders/{id}` | | order; 404 |
++ | POST | `/orders/{id}/pay` | `{ paymentReference, amount }` | 200 order; 409 `not_payable` / `amount_mismatch` |
++ | POST | `/orders/{id}/ship` | `{ trackingNumber }` | 200 order; 409 `not_shippable` / `already_shipped` |
+++| POST | `/orders/{id}/cancel` | | 200 order; 409 `not_cancellable` / `cancellation_window_expired` |
++ 
++-Rule violations return 409 with `{ code, message }`. Order status is serialized as a string: `Placed`, `Paid`, `Shipped`.
+++Rule violations return 409 with `{ code, message }`. Order status is serialized as a string: `Placed`, `Paid`, `Shipped`, `Cancelled`.
+diff --git a/.scratch/order-cancellation/spec.md b/.scratch/order-cancellation/spec.md
+new file mode 100644
+index 0000000..a68b472
+--- /dev/null
++++ b/.scratch/order-cancellation/spec.md
+@@ -0,0 +1,80 @@
++# Order cancellation
++
++Status: ready-for-agent
++
++## Problem Statement
++
++A customer sometimes changes their mind right after placing an order — before it's been paid, or shortly after. Today OrderService gives them no way to call that off: once an order is `Placed`, it can only move forward through `Paid` and `Shipped`. Support has no supported path to undo an order either.
++
++## Solution
++
++Add a `Cancel` command to `OrderService`: `POST /orders/{id}/cancel`, no request body. A `Placed` or `Paid` order can be cancelled within 30 minutes of being placed (exactly 30 minutes still counts). Cancelling releases the order's reserved stock back to available; if the order had been paid, cancelling also records a refund for the full amount paid, so another team can action the actual money movement. A `Shipped` order, or any cancel request arriving after the 30-minute window, is refused with 409. Repeating a cancel on an already-`Cancelled` order succeeds (200) and changes nothing, however late the repeat arrives.
++
++## User Stories
++
++1. As a customer, I want to cancel an order I just placed, so that I'm not charged or shipped something I no longer want.
++2. As a customer, I want to cancel an order I've already paid for, within the cancellation window, so that I can get my money back without contacting support.
++3. As a customer, I want the order's status to show `Cancelled` immediately after I cancel it, so I have confirmation it worked.
++4. As a customer, I want my cancel request refused with a clear reason if the order has already shipped, so I understand why I can't cancel it.
++5. As a customer, I want my cancel request refused with a clear reason if I waited too long, so I understand why I missed the window.
++6. As a client developer integrating with OrderService, I want distinct error codes for "already shipped" and "cancellation window expired", so I can show the customer an accurate, specific message.
++7. As a client developer, I want to safely retry a cancel request without worrying about double effects, so that network retries are safe.
++8. As a client developer, I want the cancel response to have the same shape as `GET /orders/{id}`, so I don't need a separate type to deserialize it.
++9. As a client developer, I want a 404 when cancelling an order ID that doesn't exist, so I can distinguish "wrong ID" from "can't be cancelled".
++10. As the warehouse/stock system, I want stock reserved for a cancelled order released back to available, so other customers can buy it.
++11. As the warehouse/stock system, I want on-hand stock left untouched by a cancellation, so physical inventory counts stay accurate — nothing was ever taken off the shelf.
++12. As the finance/refund team, I want a refund recorded against the order when a paid order is cancelled, so we know money needs to go back to the customer.
++13. As the finance/refund team, I want the refund to carry the original payment reference, so we know exactly which payment to reverse.
++14. As the finance/refund team, I want the refund to carry a timestamp, so we can audit when the cancellation — and the resulting obligation to refund — occurred.
++15. As the finance/refund team, I want exactly one refund per cancelled order, never duplicated by a retried cancel request, so we never double-refund a customer.
++16. As a support agent investigating a customer query, I want an order's `refunds` array to be empty when no refund was ever recorded, so I can tell at a glance whether a refund is owed.
++17. As a developer maintaining OrderService, I want `Cancel` to follow the same idempotent, check-then-mutate-then-touch-stock-once pattern as `Pay` and `Ship`, so the code stays consistent and predictable (ADR 0002).
++18. As a developer maintaining OrderService, I want the cancellation window boundary computed from the injected `TimeProvider`, so tests can control time precisely and production code never calls `DateTime.Now`/`UtcNow` (ADR 0001).
++19. As a developer maintaining OrderService, I want an order placed exactly 30 minutes ago to still be cancellable, so the boundary is inclusive and unsurprising.
++20. As a product owner, I want cancellation scoped to pre-shipment orders only, so we never have to claw back goods already handed to a carrier.
++21. As a product owner, I want the 30-minute window measured from when the order was placed, not from when it was paid, so a slow payment doesn't reopen or extend the cancellation window.
++
++## Implementation Decisions
++
++- New endpoint: `POST /orders/{id}/cancel`, no request body, mapped in `OrderEndpoints.cs` alongside `pay`/`ship`, delegating to a new `OrderHandlers.CancelAsync`.
++- New `OrderStatus` value: `Cancelled`, added to the existing enum (`Placed`, `Paid`, `Shipped`, `Cancelled`). It is a terminal branch reachable only from `Placed` or `Paid`, never from `Shipped`; once `Cancelled`, no further transition is possible.
++- New domain method `Order.Cancel(now)`, following the existing idempotent-check-first pattern used by `Pay`/`Ship`:
++  1. If `Status` is already `Cancelled` → success no-op. No new refund, no new stock release, regardless of how much time has passed.
++  2. Else if `Status` is `Shipped` → fail with a new `not_cancellable` domain error.
++  3. Else if `now - PlacedAt` is more than 30 minutes → fail with a new `cancellation_window_expired` domain error. The boundary is inclusive: exactly 30 minutes still permits cancellation.
++  4. Otherwise (`Status` is `Placed` or `Paid`, within the window): if `Status` was `Paid`, record a refund for the order's `Total`, referencing the original payment's reference, timestamped at `now`. Set `Status = Cancelled` and `CancelledAt = now`.
++- New `DomainError` entries on `OrderErrors`, following the existing flat-string convention: `NotCancellable` (`not_cancellable`) and `CancellationWindowExpired` (`cancellation_window_expired`).
++- New `Refund` domain record: `Refund(string PaymentReference, decimal Amount, DateTimeOffset RefundedAt)`. `Order` gains an internal collection of refunds (practically at most one) exposed as `IReadOnlyList<Refund> Refunds`, plus a public `DateTimeOffset? CancelledAt`.
++- `OrderHandlers.CancelAsync(Guid id)`: loads the order; returns `(null, null)` if not found, matching the existing `GetAsync`/`PayAsync`/`ShipAsync` not-found pattern (→ 404). Captures whether the order was already `Cancelled` *before* calling `order.Cancel(clock.GetUtcNow())` — mirroring how `ShipAsync` captures `wasShipped` before calling `order.Ship(...)`. On failure, returns `(null, error)` (→ 409). On success, only if cancellation just took effect for the first time (not a repeat no-op), release every order line's reservation via `Product.Release`, in the same `SaveChanges` as the status change. Note this release happens whenever cancellation first succeeds — whether the order was `Placed` or `Paid` — since stock is reserved at `Place` time regardless of payment status; it is only *committed* (and thus ineligible for release) once `Shipped`.
++- `OrderDto` gains `DateTimeOffset? CancelledAt` and `IReadOnlyList<RefundDto> Refunds` (always present, an empty list when no refund was recorded). New `RefundDto(string PaymentReference, decimal Amount, DateTimeOffset RefundedAt)`.
++- `GLOSSARY.md` has already been updated with `Cancel`, `Refund`, and an amended `Status` line (`Placed` → `Paid` → `Shipped`, or `Placed`/`Paid` → `Cancelled`).
++- This extends ADR 0002's "status only moves forward" model with a new terminal branch. A follow-up ADR documenting this extension (and the 30-minute window) is recommended but intentionally not written as part of this spec — flagged for the user/implementer to author once the design is built.
++
++## Testing Decisions
++
++- Good tests here assert only externally observable behavior: HTTP status code, response body shape and values, and stock levels (`Available`/`OnHand`) via the existing `/products/{sku}` read — never internal method calls or private state.
++- All new tests belong in `OrderApiTests.cs` — a single seam, confirmed with the user — using the existing per-scenario `[Fact]` style and `TestApp` helpers (`_app.PlaceAsync`, `_app.PayAsync`, `_app.Clock.Advance(...)`). Add a `CancelAsync(client, order)` helper to `TestApp.cs`, mirroring `PayAsync`/`ShipAsync`.
++- No `OrderDomainTests.cs` additions for `Order.Cancel` — consolidated to the API seam per discussion with the user, rather than following the dual domain+API testing precedent `Pay`/`Ship` have.
++- Scenarios to cover, mirroring existing `Pay`/`Ship` test names and structure:
++  - `Cancelling_a_placed_order_releases_stock_and_sets_status` — status becomes `Cancelled`, `CancelledAt` is set, `Refunds` is empty, `Available` is restored, `OnHand` is unchanged.
++  - `Cancelling_a_paid_order_records_a_refund_and_releases_stock` — `Refunds` has exactly one item with the correct `PaymentReference`, `Amount`, and `RefundedAt`; stock is released.
++  - `Cancelling_twice_does_not_release_stock_or_refund_twice` — mirrors `Shipping_twice_does_not_move_stock_twice`: cancel, advance the clock, cancel again; both calls return 200, but stock and `Refunds` only reflect a single cancellation.
++  - `Cancelling_a_shipped_order_is_a_conflict` — 409, code `not_cancellable`.
++  - `Cancelling_after_the_window_is_a_conflict` — place, advance the clock past 30 minutes, cancel; 409, code `cancellation_window_expired`.
++  - `Cancelling_exactly_at_the_window_boundary_succeeds` — advance the clock exactly 30 minutes, cancel succeeds.
++  - `Cancelling_an_unknown_order_is_not_found` — mirrors `Unknown_order_is_not_found`, 404.
++
++## Out of Scope
++
++- Actually transmitting refunded money to the customer — handled by another team; this feature only records that a refund is owed.
++- Cancelling a `Shipped` order, under any circumstance.
++- A cancellation reason/comment field, or any authorization/actor check on who may cancel.
++- Partial cancellation of individual order lines.
++- A configurable cancellation window — 30 minutes is fixed, per the product owner's answer.
++- Authoring the follow-up ADR extending ADR 0002 — noted as a recommendation, not produced here.
++
++## Further Notes
++
++- `docs/agents/triage-labels.md` does not exist in this repo, and `.scratch/` did not exist before this spec — this is the first feature directory created under it. The user has been told to run `/setup-matt-pocock-skills` to get the full triage label vocabulary; `ready-for-agent` was applied directly since the `/to-spec` skill names it explicitly.
++- The 30-minute window is measured from `PlacedAt` only, never from `PaidAt` — a `Paid` order can already be outside the window the moment it's paid, if payment happened late.
++- The exact error code strings (`not_cancellable`, `cancellation_window_expired`) and the `RefundDto` fields beyond `Amount` (`PaymentReference`, `RefundedAt`) were judgment calls the product owner explicitly delegated ("no requirement, do what you think is reasonable") — flagged here as assumptions, not hard requirements.

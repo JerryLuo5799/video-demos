@@ -1,0 +1,86 @@
+diff --git a/.scratch/order-cancellation/spec.md b/.scratch/order-cancellation/spec.md
+new file mode 100644
+index 0000000..9138350
+--- /dev/null
++++ b/.scratch/order-cancellation/spec.md
+@@ -0,0 +1,80 @@
++Status: ready-for-agent
++
++# Order cancellation
++
++## Problem Statement
++
++A customer who places an order sometimes needs to stop it before it ships — they changed their mind, made a mistake, or no longer need the goods. Today OrderService has no way to do this: once an order is `Placed`, it can only move forward (`Paid` → `Shipped`), and there is no way for a customer to back out, even if they've already paid and the order hasn't shipped yet. Customers in this situation have no self-service option and no record of what happens to money they've already paid.
++
++## Solution
++
++Add a cancel command to OrderService: `POST /orders/{id}/cancel`.
++
++- A `Placed` or `Paid` order can be cancelled, but only within 30 minutes of being placed. Cancelling releases the order's reserved stock, and — if the order was paid — records exactly one refund for the full amount paid.
++- A `Shipped` order can never be cancelled. Neither can an order whose 30-minute cancellation window has closed, even if it's still `Placed` or `Paid`.
++- Cancelling an order that's already `Cancelled` succeeds and changes nothing (idempotent), no matter how late the repeat request arrives.
++- The response shape matches `GET /orders/{id}`.
++- OrderService only *records* that a refund is owed; actually returning the money is another team's responsibility.
++
++## User Stories
++
++1. As a customer, I want to cancel an order I placed but haven't paid for yet, so that I'm not charged for something I no longer want.
++2. As a customer, I want to cancel an order I've already paid for but that hasn't shipped yet, so that I can get my money back without waiting for it to ship and arranging a return.
++3. As a customer, I want my cancellation request rejected once the order has shipped, so that I understand I now need a return instead.
++4. As a customer, I want the order's status to show `Cancelled` immediately after I cancel it, so that I have confirmation the cancellation worked.
++5. As a customer, I want to see when my order was cancelled, so that I have a timestamp for my own records and support conversations.
++6. As a customer, I want to see a record of my refund amount on the cancelled order, so that I know how much money to expect back.
++7. As a customer, I want retrying my cancel request (e.g. after a network timeout) to be safe, so that I never get a different result or a duplicate effect from repeating the same request.
++8. As a warehouse/inventory system, I want stock reserved for a cancelled order released back to available, so that other customers can buy it.
++9. As a warehouse/inventory system, I want on-hand stock to be unaffected by a cancellation, so that inventory counts stay accurate.
++10. As the payments team, I want a reliable record of which orders were cancelled with a refund owed, and for how much, so that we can action the actual money transfer in our own system.
++11. As the payments team, I want OrderService to never attempt to move money itself, so that refund execution stays our responsibility and is never double-processed.
++12. As a support agent, I want to see on an order whether it was cancelled, when, and whether a refund was recorded, so that I can answer customer questions without cross-referencing other systems.
++13. As an API consumer, I want a 404 when I try to cancel an order that doesn't exist, so that I can distinguish "no such order" from "can't be cancelled."
++14. As an API consumer, I want a 409 with a machine-readable `code` and `message` when an order can't be cancelled, so that I can show the customer a clear reason, consistent with every other command in this API.
++15. As an API consumer, I want the cancel endpoint's success response to have the same shape as `GET /orders/{id}`, so that I can reuse the same client-side order model.
++16. As a developer integrating with OrderService, I want cancellation to follow the same idempotency guarantee as `Pay` and `Ship`, so that I don't need special-case retry logic for this command.
++17. As a developer maintaining OrderService, I want `Cancelled` to be a clearly terminal status, so that no other command (`Pay`, `Ship`, or `Cancel` again) can mutate a cancelled order.
++18. As a future maintainer, I want the domain glossary and ADRs to describe cancellation and refunds, so that I understand why cancellation branches off the forward-only status line instead of extending it.
++
++## Implementation Decisions
++
++- `OrderStatus` gains a `Cancelled` value: terminal, reachable only from `Placed` or `Paid`, never from `Shipped`.
++- A new `Cancel` command on the `Order` aggregate follows the existing `Pay`/`Ship` pattern (returns a result carrying an optional domain error; mutates the order in place on success):
++  - From `Placed`: sets status to `Cancelled` and stamps a cancellation timestamp. No refund is recorded (nothing was paid).
++  - From `Paid`: sets status to `Cancelled`, stamps the cancellation timestamp, and appends exactly one refund for the order's recorded payment amount (by existing invariant, this always equals the order total).
++  - From `Cancelled`: no-op success — no mutation, regardless of elapsed time since the original cancellation.
++  - From `Shipped`: fails with a new "not cancellable" domain error ("Shipped orders cannot be cancelled.").
++  - From `Placed` or `Paid`, once more than 30 minutes have passed since the order was placed: fails with a new "cancellation expired" domain error ("Orders can only be cancelled within 30 minutes of being placed."). This check runs after the already-`Cancelled` no-op and the `Shipped` rejection, so neither of those is affected by how much time has passed.
++- Handler-level orchestration mirrors the existing Place-rollback/Ship-commit pattern: on a successful `Placed`→`Cancelled` or `Paid`→`Cancelled` transition, the handler releases the order's reserved stock for every line (the same stock-release side effect already used to roll back a failed `Place`), in the same persistence transaction as the status change. The handler checks whether the order was already `Cancelled` before releasing stock, so the idempotent no-op path never double-releases.
++- New endpoint `POST /orders/{id}/cancel`, no request body, mapped the same way as the existing `pay`/`ship` routes (success → 200, domain error → 409, missing order → 404).
++- The order response DTO gains a nullable cancellation timestamp (null unless cancelled) and a refunds list (empty array when none); both `GET /orders/{id}` and the cancel endpoint's success response share this one DTO shape.
++- A new refund DTO carries an amount and a refund timestamp, mirroring the existing paid-at/shipped-at timestamp convention. Refunds are persisted as an owned collection on the order, the same pattern already used for payments.
++- Refunds are records only: OrderService never attempts to execute a refund. Actually moving money is out of scope and belongs to another team's system (see ADR 0003).
++- The domain glossary and ADR 0003 (already added to the repo) describe `Cancel`, `Refund`, and the revised status model, and should be treated as settled context rather than re-decided during implementation.
++
++## Testing Decisions
++
++- A good test asserts observable behavior — status codes, response bodies, resulting order/stock state — never internal implementation details like whether a particular private method was invoked.
++- Reuse the two existing test seams used for every other command; no new seam is introduced:
++  - **Domain unit tests** on `Order` directly: construct a `Placed` order (and a `Paid` order) in memory and call `Cancel`, asserting the resulting status, cancellation timestamp, and refunds list (or absence of one), plus the idempotent no-op and `Shipped`-rejection cases — no database involved.
++  - **HTTP integration tests** through the existing `WebApplicationFactory`-based test fixture: add a `cancel` helper mirroring the existing place/pay/ship helpers, and assert the full stack — 200 and correct order shape for cancelling a `Placed` or `Paid` order, released stock visible via the products endpoint, 409 `{code, message}` for a `Shipped` order, 404 for an unknown id, and idempotent repeat-cancel behavior (including after advancing the fake clock, since the no-op must hold "however late the retry arrives").
++- Prior art: the existing domain tests for `Pay` and `Ship` (status transition + idempotent-repeat cases) are the direct template for the new domain tests; the existing HTTP tests for `Pay` and `Ship` (which compose place→pay→ship via chained fixture helpers and assert stock via the products endpoint) are the direct template for the new HTTP tests.
++- No handler-level test tier is introduced — consistent with the rest of the codebase, where the handler layer is only ever covered transitively through the HTTP tests.
++
++## Out of Scope
++
++- Actually executing or sending a refund (moving money) — only recording that one is owed.
++- Partial cancellation of individual order lines — cancellation always applies to the whole order.
++- Cancelling a `Shipped` order, or any post-delivery returns flow.
++- Capturing a reason or comment on cancellation (the endpoint takes no request body).
++- Authorization/permission checks on who may call cancel (matches the rest of OrderService, which has none today).
++- Notifications (email/webhook) triggered by cancellation.
++- Reconciliation between recorded refunds and the payments team's actual payout system.
++
++## Further Notes
++
++- This spec was shaped by a grilling session. The pivotal decision was the product owner overriding the initial recommendation of "only `Placed` orders can be cancelled" to also allow cancelling `Paid` orders — this is what introduces the `Refund` concept into the domain for the first time.
++- The exact refund DTO shape (amount + timestamp) and the cancellation timestamp field were filled in as reasonable implementation choices under the product owner's explicit "use your judgement" latitude, not as hard requirements beyond "at least an amount."
++- The triage label vocabulary file (`triage-labels.md`) referenced by `docs/agents/issue-tracker.md` does not exist in this repo yet; the `Status:` line above uses the literal `ready-for-agent` label named by the spec-writing skill itself.
++- The 30-minute cancellation window (see Implementation Decisions) was not surfaced during grilling; it was only discovered once acceptance tests failed against the first implementation. It's recorded here and in ADR 0003 after the fact so this spec stays an accurate account of the agreed behavior.
