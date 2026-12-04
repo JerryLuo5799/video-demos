@@ -10,6 +10,7 @@ Writes out/verify.txt.
 """
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -27,7 +28,13 @@ def fresh_copy(dst: Path, patches: list[Path]) -> Path:
         shutil.rmtree(dst)
     grade.copy_tree(grade.STARTER, dst)
     for patch in patches:
-        subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=dst, check=True)
+        # The copy sits inside this repository (.work/), where `git apply` would resolve the patch's paths
+        # from the repository root and silently skip them; stop git from finding the outer repository.
+        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(dst.parent)}
+        subprocess.run(["git", "apply", "--whitespace=nowarn", str(patch)], cwd=dst, check=True, env=env)
+    if patches and not any("cancel" in f.read_text(encoding="utf-8", errors="ignore").lower()
+                           for f in dst.rglob("*.cs")):
+        sys.exit(f"{dst.name}: patch applied nothing")
     return dst
 
 
