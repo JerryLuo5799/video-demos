@@ -1,0 +1,8 @@
+starter     R0=fail R1=fail R2=fail R3=fail R4=fail R5=fail  regression 20/20  OK
+reference   R0=PASS R1=PASS R2=PASS R3=PASS R4=PASS R5=PASS  regression 20/20  OK
+mutant-R1   R0=PASS R1=fail R2=PASS R3=PASS R4=PASS R5=PASS  regression 20/20  OK
+mutant-R2   R0=PASS R1=PASS R2=fail R3=PASS R4=PASS R5=PASS  regression 20/20  OK
+mutant-R3   R0=PASS R1=PASS R2=PASS R3=fail R4=PASS R5=PASS  regression 20/20  OK
+mutant-R4   R0=PASS R1=PASS R2=PASS R3=PASS R4=fail R5=PASS  regression 20/20  OK
+mutant-R5   R0=PASS R1=PASS R2=PASS R3=PASS R4=PASS R5=fail  regression 20/20  OK
+verify: all as expected

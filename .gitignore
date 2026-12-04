@@ -1,0 +1,10 @@
+bin/
+obj/
+.vs/
+*.user
+.work/
+.venv/
+__pycache__/
+*.pyc
+*.settings.json
+TestResults/

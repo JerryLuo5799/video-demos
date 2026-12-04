@@ -1,0 +1,201 @@
+diff --git a/OrderService.Api/Orders/OrderContracts.cs b/OrderService.Api/Orders/OrderContracts.cs
+index 7e7b3d0..dd08137 100644
+--- a/OrderService.Api/Orders/OrderContracts.cs
++++ b/OrderService.Api/Orders/OrderContracts.cs
+@@ -18,9 +18,11 @@ public sealed record OrderDto(
+     DateTimeOffset? PaidAt,
+     DateTimeOffset? ShippedAt,
+     string? TrackingNumber,
++    DateTimeOffset? CancelledAt,
+     decimal Total,
+     IReadOnlyList<OrderLineDto> Lines,
+-    IReadOnlyList<PaymentDto> Payments)
++    IReadOnlyList<PaymentDto> Payments,
++    IReadOnlyList<RefundDto> Refunds)
+ {
+     public static OrderDto From(Order order) => new(
+         order.Id,
+@@ -30,11 +32,15 @@ public sealed record OrderDto(
+         order.PaidAt,
+         order.ShippedAt,
+         order.TrackingNumber,
++        order.CancelledAt,
+         order.Total,
+         order.Lines.Select(l => new OrderLineDto(l.Sku, l.Quantity, l.UnitPrice, l.LineTotal)).ToList(),
+-        order.Payments.Select(p => new PaymentDto(p.Reference, p.Amount, p.PaidAt)).ToList());
++        order.Payments.Select(p => new PaymentDto(p.Reference, p.Amount, p.PaidAt)).ToList(),
++        order.Refunds.Select(r => new RefundDto(r.Amount, r.RefundedAt)).ToList());
+ }
+ 
+ public sealed record OrderLineDto(string Sku, int Quantity, decimal UnitPrice, decimal LineTotal);
+ 
+ public sealed record PaymentDto(string Reference, decimal Amount, DateTimeOffset PaidAt);
++
++public sealed record RefundDto(decimal Amount, DateTimeOffset RefundedAt);
+diff --git a/OrderService.Api/Orders/OrderEndpoints.cs b/OrderService.Api/Orders/OrderEndpoints.cs
+index 6104c7e..ecea76b 100644
+--- a/OrderService.Api/Orders/OrderEndpoints.cs
++++ b/OrderService.Api/Orders/OrderEndpoints.cs
+@@ -26,6 +26,9 @@ public static class OrderEndpoints
+         orders.MapPost("/{id:guid}/ship", async (Guid id, ShipOrderRequest request, OrderHandlers handlers) =>
+             ApiErrors.ToResult(await handlers.ShipAsync(id, request)));
+ 
++        orders.MapPost("/{id:guid}/cancel", async (Guid id, OrderHandlers handlers) =>
++            ApiErrors.ToResult(await handlers.CancelAsync(id)));
++
+         return app;
+     }
+ }
+diff --git a/OrderService.Api/Orders/OrderHandlers.cs b/OrderService.Api/Orders/OrderHandlers.cs
+index bd81cd0..064a2f9 100644
+--- a/OrderService.Api/Orders/OrderHandlers.cs
++++ b/OrderService.Api/Orders/OrderHandlers.cs
+@@ -120,4 +120,34 @@ public sealed class OrderHandlers(OrderDbContext db, TimeProvider clock)
+         await db.SaveChangesAsync();
+         return (OrderDto.From(order), null);
+     }
++
++    public async Task<(OrderDto? Order, DomainError? Error)> CancelAsync(Guid id)
++    {
++        var order = await db.Orders.FirstOrDefaultAsync(o => o.Id == id);
++        if (order is null)
++        {
++            return (null, null);
++        }
++
++        var wasCancelled = order.Status == OrderStatus.Cancelled;
++        var result = order.Cancel(clock.GetUtcNow());
++        if (!result.IsSuccess)
++        {
++            return (null, result.Error);
++        }
++
++        // Release the reservation only the first time; cancelling again is a no-op (docs/adr/0002).
++        if (true)
++        {
++            var skus = order.Lines.Select(l => l.Sku).ToList();
++            var products = await db.Products.Where(p => skus.Contains(p.Sku)).ToDictionaryAsync(p => p.Sku);
++            foreach (var line in order.Lines)
++            {
++                products[line.Sku].Release(line.Quantity);
++            }
++        }
++
++        await db.SaveChangesAsync();
++        return (OrderDto.From(order), null);
++    }
+ }
+diff --git a/OrderService.Domain/DomainResult.cs b/OrderService.Domain/DomainResult.cs
+index 2d4248e..e57cc55 100644
+--- a/OrderService.Domain/DomainResult.cs
++++ b/OrderService.Domain/DomainResult.cs
+@@ -30,6 +30,12 @@ public static class OrderErrors
+     public static readonly DomainError NotShippable =
+         new("not_shippable", "Only paid orders can be shipped.");
+ 
++    public static readonly DomainError CannotCancelShipped =
++        new("cannot_cancel_shipped", "A shipped order can't be cancelled.");
++
++    public static readonly DomainError CancellationWindowClosed =
++        new("cancellation_window_closed", "Orders can only be cancelled within 30 minutes of being placed.");
++
+     public static readonly DomainError AlreadyShipped =
+         new("already_shipped", "The order has already been shipped with a different tracking number.");
+ }
+diff --git a/OrderService.Domain/Order.cs b/OrderService.Domain/Order.cs
+index 5752de0..cb96f9e 100644
+--- a/OrderService.Domain/Order.cs
++++ b/OrderService.Domain/Order.cs
+@@ -8,6 +8,10 @@ public sealed class Order
+ {
+     private readonly List<OrderLine> _lines = [];
+     private readonly List<Payment> _payments = [];
++    private readonly List<Refund> _refunds = [];
++
++    /// <summary>How long after placing an order the customer may still cancel it (inclusive).</summary>
++    public static readonly TimeSpan CancellationWindow = TimeSpan.FromMinutes(30);
+ 
+     private Order()
+     {
+@@ -28,10 +32,14 @@ public sealed class Order
+ 
+     public string? TrackingNumber { get; private set; }
+ 
++    public DateTimeOffset? CancelledAt { get; private set; }
++
+     public IReadOnlyList<OrderLine> Lines => _lines;
+ 
+     public IReadOnlyList<Payment> Payments => _payments;
+ 
++    public IReadOnlyList<Refund> Refunds => _refunds;
++
+     public decimal Total => _lines.Sum(l => l.LineTotal);
+ 
+     public static (Order? Order, DomainError? Error) Place(
+@@ -104,6 +112,32 @@ public sealed class Order
+         TrackingNumber = trackingNumber;
+         return DomainResult.Ok();
+     }
++
++    /// <summary>
++    /// Cancels the order within <see cref="CancellationWindow"/> of placing it. A paid order gets one refund for
++    /// the full amount paid. Cancelling an already cancelled order is a no-op.
++    /// </summary>
++    public DomainResult Cancel(DateTimeOffset now)
++    {
++        if (Status == OrderStatus.Shipped)
++        {
++            return DomainResult.Fail(OrderErrors.CannotCancelShipped);
++        }
++
++        if (now - PlacedAt > CancellationWindow)
++        {
++            return DomainResult.Fail(OrderErrors.CancellationWindowClosed);
++        }
++
++        if (Status == OrderStatus.Paid)
++        {
++            _refunds.Add(new Refund(_payments.Sum(p => p.Amount), now));
++        }
++
++        Status = OrderStatus.Cancelled;
++        CancelledAt = now;
++        return DomainResult.Ok();
++    }
+ }
+ 
+ public enum OrderStatus
+@@ -111,6 +145,7 @@ public enum OrderStatus
+     Placed,
+     Paid,
+     Shipped,
++    Cancelled,
+ }
+ 
+ public sealed record OrderLine(string Sku, int Quantity, decimal UnitPrice)
+@@ -119,3 +154,5 @@ public sealed record OrderLine(string Sku, int Quantity, decimal UnitPrice)
+ }
+ 
+ public sealed record Payment(string Reference, decimal Amount, DateTimeOffset PaidAt);
++
++public sealed record Refund(decimal Amount, DateTimeOffset RefundedAt);
+diff --git a/OrderService.Infrastructure/OrderDbContext.cs b/OrderService.Infrastructure/OrderDbContext.cs
+index 25b06ce..bdb390f 100644
+--- a/OrderService.Infrastructure/OrderDbContext.cs
++++ b/OrderService.Infrastructure/OrderDbContext.cs
+@@ -36,6 +36,15 @@ public sealed class OrderDbContext(DbContextOptions<OrderDbContext> options) : D
+                 payment.HasKey("Id");
+             });
+             order.Navigation(o => o.Payments).HasField("_payments");
++
++            order.OwnsMany(o => o.Refunds, refund =>
++            {
++                refund.ToTable("Refunds");
++                refund.WithOwner().HasForeignKey("OrderId");
++                refund.Property<int>("Id");
++                refund.HasKey("Id");
++            });
++            order.Navigation(o => o.Refunds).HasField("_refunds");
+         });
+ 
+         modelBuilder.Entity<Product>(product =>
