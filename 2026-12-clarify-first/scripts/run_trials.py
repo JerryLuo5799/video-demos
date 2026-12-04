@@ -18,7 +18,9 @@ Environment:
     MP_SKILLS     a checkout of github.com/mattpocock/skills at SKILLS_SHA (default: $WORK_DIR/mp-skills;
                   cloned automatically if missing).
     CLAUDE_CREDENTIALS  credentials file copied into each run's empty config dir
-                  (default: ~/.claude/.credentials.json).
+                  (default: ~/.claude/.credentials.json). It is copied in before every call, and if
+                  Claude Code refreshed the token during the call the new one is written back:
+                  a refresh rotates the refresh token, so a stale copy would log every later run out.
 """
 import json
 import os
@@ -89,6 +91,41 @@ NUDGE = "Proceed with your best judgment; do not wait for confirmation. Commit y
 SEAMS_OK = "Yes, those seams are fine. Go ahead."
 
 
+class ApiError(RuntimeError):
+    """Claude Code could not reach the model (authentication, usage limit, outage): not a result."""
+
+
+def expires(path: Path) -> int:
+    try:
+        return int(json.loads(path.read_text(encoding="utf-8"))["claudeAiOauth"]["expiresAt"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+
+
+def credentials_in(cfg: Path) -> None:
+    shutil.copy2(CREDENTIALS, cfg / ".credentials.json")
+
+
+def credentials_back(cfg: Path) -> None:
+    """If the call refreshed the token, the old refresh token is now dead: write the new one back."""
+    mine = cfg / ".credentials.json"
+    if expires(mine) > expires(CREDENTIALS):
+        tmp = CREDENTIALS.with_suffix(".tmp")
+        shutil.copy2(mine, tmp)
+        os.replace(tmp, CREDENTIALS)
+
+
+def api_failure(result: dict, rc: int, stdout: str) -> str | None:
+    """Text of an API-level failure (no model work happened), else None."""
+    if result.get("is_error") and (result.get("terminal_reason") == "api_error" or not result.get("modelUsage")):
+        return str(result.get("result") or result.get("terminal_reason"))
+    if not result and rc not in (0, -1):
+        return f"exit {rc} with no result event"
+    if "authentication_failed" in stdout:
+        return "authentication_failed"
+    return None
+
+
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -132,7 +169,7 @@ class Trial:
             self.git("commit", "-qm", "install mattpocock/skills (pinned) + setup overlay")
         self.base = self.git("rev-parse", "HEAD").strip()
         self.cfg.mkdir()
-        shutil.copy2(CREDENTIALS, self.cfg / ".credentials.json")
+        credentials_in(self.cfg)
 
     def git(self, *args: str) -> str:
         return subprocess.run(["git", *args], cwd=self.ws, capture_output=True, text=True,
@@ -147,6 +184,7 @@ class Trial:
         if resume and self.session:
             cmd += ["--resume", self.session]
         started = time.time()
+        credentials_in(self.cfg)
         try:
             p = subprocess.run(cmd, cwd=self.ws, env=clean_env(self.cfg), capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=CALL_TIMEOUT, stdin=subprocess.DEVNULL)
@@ -155,6 +193,7 @@ class Trial:
             stdout = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
             rc, err = -1, f"TIMEOUT after {CALL_TIMEOUT}s"
         wall = time.time() - started
+        credentials_back(self.cfg)
         with self.raw.open("a", encoding="utf-8") as f:
             f.write(json.dumps({"type": "call", "stage": stage, "at": now(), "prompt": prompt}) + "\n")
             f.write(stdout if stdout.endswith("\n") or not stdout else stdout + "\n")
@@ -180,6 +219,8 @@ class Trial:
             "duration_api_ms": result.get("duration_api_ms"), "cost_usd": result.get("total_cost_usd"),
             "usage": result.get("usage"), "model_usage": result.get("modelUsage"),
         })
+        if (fail := api_failure(result, rc, stdout)):
+            raise ApiError(f"{stage}: {fail}")
         return result.get("result") or ""
 
     def classify(self, message: str) -> list[dict]:
@@ -190,6 +231,7 @@ class Trial:
                "--max-turns", "1", "--tools", ""]
         for attempt in range(2):
             started = time.time()
+            credentials_in(self.cfg)
             p = subprocess.run(cmd, cwd=cfg_ws, env=clean_env(self.cfg), capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=600, stdin=subprocess.DEVNULL)
             # stdout can hold more than one JSON object (one per line); the last result object is the answer.
@@ -207,6 +249,9 @@ class Trial:
                 "duration_api_ms": out.get("duration_api_ms"), "cost_usd": out.get("total_cost_usd"),
                 "usage": out.get("usage"), "model_usage": out.get("modelUsage"),
             })
+            credentials_back(self.cfg)
+            if (fail := api_failure(out, p.returncode, p.stdout)):
+                raise ApiError(f"po: {fail}")
             try:
                 return po.parse_classification(out.get("result") or "")
             except (ValueError, json.JSONDecodeError) as e:
@@ -517,6 +562,7 @@ def main() -> int:
         max_block = int(args[args.index("--blocks") + 1]) if "--blocks" in args else BLOCKS
         budget = float(args[args.index("--budget") + 1]) if "--budget" in args else float("inf")
         write_config()
+        api_down = False
         for t in json.loads((OUT / "schedule.json").read_text(encoding="utf-8")):
             if t["block"] > max_block or (OUT / "runs" / t["name"] / "grade.json").exists():
                 continue
@@ -526,6 +572,8 @@ def main() -> int:
                 break
             # Infrastructure errors (crash in the driver, product owner or grader) are retried once from a
             # fresh copy; the failed attempt is kept under WORK_DIR/failed/ and logged in out/notes.md.
+            if api_down:
+                break
             for attempt in range(2):
                 try:
                     Trial(t["condition"], t["name"]).run()
@@ -539,6 +587,11 @@ def main() -> int:
                     note(f"{now()} {t['name']} attempt {attempt}: infrastructure error {e!r}; "
                          f"{'retrying from a fresh copy' if attempt == 0 else 'giving up'}")
                     print(f"{t['name']}: infrastructure error {e!r}", flush=True)
+                    if attempt == 1 and isinstance(e, ApiError):
+                        # The model is unreachable (logged out, usage limit, outage): stop instead of
+                        # burning the rest of the schedule; rerun `all` once it is back.
+                        note(f"{now()} stopping: API unavailable ({e})")
+                        api_down = True
         print(f"done; spent ${spent_so_far():.2f} on scheduled trials")
     else:
         print(__doc__)
