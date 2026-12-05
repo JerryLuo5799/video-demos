@@ -16,6 +16,7 @@
 |---|---|
 | 旧终止点（nginx 1.28 / OpenSSL 3.0.17） | TLSv1.3，`Peer Temp Key: X25519` |
 | 新终止点（nginx 1.30 / OpenSSL 3.5.9） | TLSv1.3，`Negotiated TLS1.3 group: X25519MLKEM768` |
+| Edge 158（CDP `keyExchangeGroup`，可选脚本） | 旧 X25519，新 X25519MLKEM768 |
 | 服务器握手签名（CertificateVerify，两边相同） | `ecdsa_secp256r1_sha256`：证书密钥是传统的 ECDSA P-256，签名没有迁移 |
 | ServerHello（旧 → 新） | 122 → 1,210 字节 |
 | ClientHello：只给 X25519 / 只给混合组 / OpenSSL 3.5 默认 | 310 / 1,486 / 1,544 字节 |
@@ -58,7 +59,7 @@
 - 镜像全部按 digest 固定：`nginx:1.28-bookworm` 和 `nginx:1.30`（[`docker/compose.yaml`](docker/compose.yaml)）；`mcr.microsoft.com/dotnet/aspnet:10.0`（登录应用）；`mcr.microsoft.com/dotnet/runtime:10.0-azurelinux4.0`（ML-KEM，需要 OpenSSL 3.5）。
 - SDK：`global.json` 要求 .NET 10（允许 10.0.x 的更新版本）。实跑用的是 10.0.404，客户端是 Git for Windows 自带的 OpenSSL 3.5.5。
 - 证书私钥、SQLite 库、publish 输出都在 `.work/`，不进 git。
-- 浏览器：录屏用的 Edge 截图是手动做的，不在 `run.sh` 里。做法是在 Edge 里打开 `https://localhost:8442/`，用开发者工具的 Security 面板查看。
+- 浏览器（可选，不在 `run.sh` 里）：[`scripts/edge_probe.py`](scripts/edge_probe.py) 用 Playwright 打开 Edge，通过 CDP 读浏览器报告的协商组。结果在 [`out/browser/edge-cdp.json`](out/browser/edge-cdp.json)：Edge 158 连旧终止点是 X25519，连新终止点是 X25519MLKEM768。
 
 ## 样本规模
 
