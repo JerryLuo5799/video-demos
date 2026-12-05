@@ -1,0 +1,46 @@
+check,value,expected,ok
+openssl client,3.5.5,,True
+openssl tls-old,3.0.17,,True
+openssl tls-new,3.5.9,,True
+openssl tls-old is 3.0.x,True,True,True
+openssl tls-new >= 3.5,True,True,True
+openssl client >= 3.5,True,True,True
+handshake old protocol,TLSv1.3,TLSv1.3,True
+handshake old certificate verified,OK,OK,True
+handshake old server signature (CertificateVerify),ecdsa_secp256r1_sha256,ecdsa_secp256r1_sha256,True
+handshake old serverhello bytes > 0,True,True,True
+handshake old serverhello bytes,122,,True
+handshake new protocol,TLSv1.3,TLSv1.3,True
+handshake new certificate verified,OK,OK,True
+handshake new server signature (CertificateVerify),ecdsa_secp256r1_sha256,ecdsa_secp256r1_sha256,True
+handshake new serverhello bytes > 0,True,True,True
+handshake new serverhello bytes,1210,,True
+handshake old group,X25519,X25519,True
+handshake new group,X25519MLKEM768,X25519MLKEM768,True
+clienthello x25519-only bytes,310,,True
+clienthello x25519-only measured,True,True,True
+clienthello hybrid-only bytes,1486,,True
+clienthello hybrid-only measured,True,True,True
+clienthello default bytes,1544,,True
+clienthello default measured,True,True,True
+clienthello default > 1460 (one typical TCP segment),True,True,True
+login/logout codes,401 200 200 200,401 200 200 200,True
+"/me after each step (wrong, right, logout, right)",401 200 401 200,401 200 401 200,True
+account algorithms,pbkdf2 / pbkdf2 / argon2id / argon2id,pbkdf2 / pbkdf2 / argon2id / argon2id,True
+account versions,1 1 2 2,1 1 2 2,True
+legacy hash detail,"pbkdf2 (HMAC-SHA512, 100000 iterations)",,True
+new hash detail,"argon2id (m=19456,t=2,p=1)",,True
+mlkem linux runtime,.NET 10.0.15 on Azure Linux 4.0 (Container Image),,True
+mlkem linux supported,True,True,True
+mlkem linux public key bytes,1184,1184,True
+mlkem linux ciphertext bytes,1088,1088,True
+mlkem linux shared secret bytes,32,32,True
+mlkem linux same secret,True,True,True
+mlkem host runtime,.NET 10.0.15 on Microsoft Windows 10.0.26300,,True
+mlkem host supported,True,,True
+mlkem host public key bytes,1184,,True
+mlkem host ciphertext bytes,1088,,True
+mlkem host shared secret bytes,32,,True
+mlkem host same secret,True,,True
+unit tests,"Passed!  - Failed:     0, Passed:     8, Skipped:     0, Total:     8, Duration: 2 s",,True
+unit tests failed,0,0,True

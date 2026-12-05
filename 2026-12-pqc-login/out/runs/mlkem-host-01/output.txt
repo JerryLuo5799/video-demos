@@ -1,0 +1,6 @@
+Runtime: .NET 10.0.15 on Microsoft Windows 10.0.26300
+MLKem.IsSupported: True
+public key (encapsulation key): 1184 bytes
+ciphertext:                     1088 bytes
+shared secret:                  32 bytes
+both sides got the same secret: True

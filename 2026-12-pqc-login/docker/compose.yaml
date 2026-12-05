@@ -1,0 +1,22 @@
+name: pqc-login
+services:
+  app:
+    build: { context: .., dockerfile: docker/app.Dockerfile }
+    environment:
+      DEMO_PASSWORD: ${DEMO_PASSWORD:?run.sh sets a random DEMO_PASSWORD}
+  # Old terminator: nginx 1.28 on Debian bookworm, OpenSSL 3.0
+  tls-old:
+    image: nginx:1.28-bookworm@sha256:552e7481ca93ffccd046aa658dbbed22caefbc09c66fa7cd247cbb90b8a5c609
+    ports: ["127.0.0.1:8441:443"]
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ../.work/certs:/certs:ro
+    depends_on: [app]
+  # New terminator: nginx 1.30 on Debian trixie, OpenSSL 3.5
+  tls-new:
+    image: nginx:1.30@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9
+    ports: ["127.0.0.1:8442:443"]
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ../.work/certs:/certs:ro
+    depends_on: [app]

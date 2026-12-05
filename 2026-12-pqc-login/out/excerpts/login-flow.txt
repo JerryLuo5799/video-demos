@@ -1,0 +1,13 @@
+start
+  account: {"user":"alice","algorithm":"pbkdf2 (HMAC-SHA512, 100000 iterations)","version":1}
+1. wrong password -> HTTP 401
+  /me -> HTTP 401
+  account: {"user":"alice","algorithm":"pbkdf2 (HMAC-SHA512, 100000 iterations)","version":1}
+2. right password -> HTTP 200
+  /me -> HTTP 200
+  account: {"user":"alice","algorithm":"argon2id (m=19456,t=2,p=1)","version":2}
+logout -> HTTP 200
+  /me -> HTTP 401
+3. right password again -> HTTP 200
+  /me -> HTTP 200
+  account: {"user":"alice","algorithm":"argon2id (m=19456,t=2,p=1)","version":2}

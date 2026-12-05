@@ -1,0 +1,6 @@
+Runtime: .NET 10.0.15 on Azure Linux 4.0 (Container Image)
+MLKem.IsSupported: True
+public key (encapsulation key): 1184 bytes
+ciphertext:                     1088 bytes
+shared secret:                  32 bytes
+both sides got the same secret: True

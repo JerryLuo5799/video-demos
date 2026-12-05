@@ -1,0 +1,4 @@
+$ openssl s_client -connect localhost:8441
+Peer signature type: ecdsa_secp256r1_sha256
+Peer Temp Key: X25519, 253 bits
+Protocol: TLSv1.3

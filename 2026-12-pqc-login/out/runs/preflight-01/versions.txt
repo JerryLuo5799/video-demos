@@ -1,0 +1,8 @@
+## client
+OpenSSL 3.5.5 27 Jan 2026 (Library: OpenSSL 3.5.5 27 Jan 2026)
+## tls-old
+nginx version: nginx/1.28.0
+built with OpenSSL 3.0.15 3 Sep 2024 (running with OpenSSL 3.0.17 1 Jul 2025)
+## tls-new
+nginx version: nginx/1.30.8
+built with OpenSSL 3.5.7 9 Jun 2026 (running with OpenSSL 3.5.9 29 Sep 2026)
